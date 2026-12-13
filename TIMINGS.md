@@ -1,6 +1,6 @@
 # Per-problem timings
 
-ptxc's kernel times against Emmy's own CUDA for the same problems, on the GPU runner (RTX 5090). A ratio below 1 means ptxc is faster; "faster" and "slower" mean by more than 3%, about the run-to-run noise.
+ptxc's kernel times against Emmy's own CUDA for the same problems, on the hackathon's GPU runner (RTX 5090), as submitted. What changed since, measured on an L40S, is in the last section, [After the hackathon](#after-the-hackathon-an-nvidia-l40s). A ratio below 1 means ptxc is faster; "faster" and "slower" mean by more than 3%, about the run-to-run noise.
 
 | set | problems | geometric mean, ours / reference | faster | within 3% | slower |
 |---|---|---|---|---|---|
@@ -459,3 +459,144 @@ The longest are f64 attentions whose fully unrolled module, with integer f64 rea
 * **Reference:** Emmy's own CUDA for each problem (`*.ref.cu`), compiled to PTX with NVRTC and run under the same launch. That build is a yardstick only; it is not part of the compiler or of this repo.
 * **One session:** the runner's speed drifts by about 20% between sessions, so figures from different sessions do not compare; each row's two columns come from one session.
 * **Cold times differ:** without `--iters`, `run_problems.py` shows one cold launch per problem, which reads higher (a02: about 41 µs cold against 29.3 µs here).
+
+## After the hackathon: an NVIDIA L40S
+
+Everything above is the hackathon's state, measured on the organizers' RTX 5090 runner, which is gone. In December 2026 the compiler gained lane sharing (`ptxc/lanes.py`; DESIGN.md, "Lanes that share work") and three smaller changes, and all 347 problems were run again on an NVIDIA L40S (sm_89) rented from Modal (`tools/gpu_runner.py`). Three compilers took turns on one GPU in one container: `compile.py` as it is now, the hackathon submission (commit 5e09eb8), and Emmy's own CUDA through NVRTC. All 347 pass with both versions of ptxc; the reference fails the same 11 as before.
+
+| set | problems | now / reference | submission / reference | now / submission |
+|---|---|---|---|---|
+| pointwise | 49 (47 with a reference) | 1.00× | 1.00× | 1.00× |
+| reductions | 23 | 0.96× | 0.96× | 1.00× |
+| matmul | 23 | 0.88× | 0.93× | 0.95× |
+| fused | 22 | 0.96× | 0.96× | 1.00× |
+| attention | 32 | 0.20× | 0.55× | 0.36× |
+| data types | 19 (16 with a reference) | 1.00× | 1.00× | 1.00× |
+| f16 matmul on tensor cores | 9 | 0.99× | 1.00× | 1.00× |
+| f16 attention on tensor cores | 9 | 0.81× | 0.84× | 0.97× |
+| the open problems in f16, f64 and i32 | 39 (36 with a reference) | 0.80× | 0.92× | 0.89× |
+| attention and reductions in f16 and f64 | 98 (95 with a reference) | 0.46× | 0.79× | 0.59× |
+| ops no other problem uses | 24 | 1.00× | 1.00× | 1.00× |
+| **all f32 (the five categories)** | 149 (147 with a reference) | 0.68× | 0.86× | 0.80× |
+| **all** | 347 (336 with a reference) | 0.66× | 0.86× | 0.77× |
+
+What changed against the submission, by problem:
+
+* **Lane sharing: 50 problems**, all attention, 25 of the 32 in f32 and 25 in f64.
+* **`.minnctapersm 1`: 197 of the 382 kernels**, those launched as at most 16 blocks whose lanes share nothing. ptxas may then use every register, and keeps more loads under way. It is the only change in 150 problems. Over the 26 of these problems that take more than 4.5 µs it gives 0.91× the submission's time.
+* **A row clamp: 30 f16 problems** on tensor cores, where a fragment read past an operand's last row now reads that row (the simulator found the read).
+* **One load for a `roll`: 2 problems**, which loaded both candidates of each element, one of them outside the buffer (the simulator found that too).
+* **Nothing: 115 problems** are the submission's PTX, byte for byte.
+
+The 32 f32 attention problems together take 640 µs now, 2541 µs with the submission and 4926 µs with the reference. The submission's times on this GPU are close to its times on the RTX 5090 (`a01_attention` 41.5 µs here, 41.6 there; `w_a_512x64` 199 against 171 µs), but times on two GPU models do not compare, and neither do these with the tables above.
+
+### f32 attention (32 problems, 0.20×)
+
+From the largest gain over the submission to none. The last 7 are not shared. Four of them (`v_a_256x16`, `y_a_32x128x256x64`, `y_a_64x32x16x32`, `x_a_48x80x40`) split the keys across threads and combine with a warp shuffle, so the lanes of a warp hold different keys and have nothing alike. In `x_a_cross`, `y_a_16x64x512x64` and `v_a_32x64` a thread holds 3 output columns, a row has 11 or 22 cells, and no aligned group of lanes holds one row.
+
+| problem | now (µs) | submission (µs) | reference (µs) | now / submission | now / reference |
+|---|---|---|---|---|---|
+| `x_a_long_kv` | 97.46 | 1152.33 | 1977.29 | 0.08× | 0.05× |
+| `y_a_64x64x256x64` | 16.41 | 152.04 | 263.51 | 0.11× | 0.06× |
+| `w_a_512x64` | 22.69 | 199.45 | 380.00 | 0.11× | 0.06× |
+| `y_a_128x64x128x64` | 6.60 | 55.85 | 80.86 | 0.12× | 0.08× |
+| `y_a_32x64x64x64` | 5.38 | 40.13 | 65.12 | 0.13× | 0.08× |
+| `y_a_256x32x256x32` | 7.94 | 55.70 | 83.55 | 0.14× | 0.10× |
+| `a01_attention` | 6.04 | 41.55 | 79.89 | 0.15× | 0.08× |
+| `a02_attention_128` | 4.84 | 28.00 | 31.43 | 0.17× | 0.15× |
+| `y_a_96x64x96x48` | 7.66 | 42.41 | 60.87 | 0.18× | 0.13× |
+| `y_s_2x2x64x32` | 11.29 | 55.65 | 78.95 | 0.20× | 0.14× |
+| `v_a_rect` | 8.52 | 32.31 | 38.12 | 0.26× | 0.22× |
+| `y_s_2x2x32x32` | 30.95 | 107.21 | 495.33 | 0.29× | 0.06× |
+| `w_a_sdpa` | 7.05 | 23.41 | 49.32 | 0.30× | 0.14× |
+| `y_s_1x4x128x64` | 11.90 | 38.56 | 122.31 | 0.31× | 0.10× |
+| `y_a_64x64x32x64` | 3.24 | 8.21 | 14.77 | 0.40× | 0.22× |
+| `x_a_sdpa_b2h4` | 3.40 | 8.39 | 12.51 | 0.41× | 0.27× |
+| `y_s_1x2x48x64` | 8.70 | 21.00 | 30.45 | 0.41× | 0.29× |
+| `x_a_causal` | 8.64 | 20.39 | 24.66 | 0.42× | 0.35× |
+| `y_s_1x1x256x64` | 43.20 | 98.64 | 289.87 | 0.44× | 0.15× |
+| `y_s_2x2x32x64` | 4.53 | 10.33 | 29.46 | 0.44× | 0.15× |
+| `y_s_1x8x64x32` | 8.02 | 16.99 | 24.82 | 0.47× | 0.32× |
+| `y_s_2x4x16x64` | 3.23 | 6.22 | 16.39 | 0.52× | 0.20× |
+| `y_s_4x2x32x64` | 6.63 | 11.57 | 34.55 | 0.57× | 0.19× |
+| `y_a_48x32x48x32` | 5.75 | 8.16 | 17.45 | 0.70× | 0.33× |
+| `x_a_16` | 3.21 | 3.70 | 5.04 | 0.87× | 0.64× |
+| `v_a_32x64` | 10.00 | 10.92 | 22.57 | 0.92× | 0.44× |
+| `y_a_16x64x512x64` | 221.46 | 228.29 | 432.73 | 0.97× | 0.51× |
+| `y_a_32x128x256x64` | 20.23 | 20.28 | 35.24 | 1.00× | 0.57× |
+| `v_a_256x16` | 8.70 | 8.71 | 8.47 | 1.00× | 1.03× |
+| `x_a_48x80x40` | 5.50 | 5.50 | 7.13 | 1.00× | 0.77× |
+| `y_a_64x32x16x32` | 3.43 | 3.42 | 3.82 | 1.00× | 0.90× |
+| `x_a_cross` | 27.63 | 26.14 | 109.31 | 1.06× | 0.25× |
+
+### f64 attention with lane sharing (25 problems, 0.11× the submission's time)
+
+f64 gains the most: a lane's share of the dot products is also its share of the f64 reads, which sm_89 converts at 1/64 of the f32 rate.
+
+| problem | now (µs) | submission (µs) | reference (µs) | now / submission | now / reference |
+|---|---|---|---|---|---|
+| `c_f64_w_a_512x64` | 190.25 | 3993.01 | 8368.19 | 0.05× | 0.02× |
+| `c_f64_y_a_32x64x64x64` | 14.15 | 285.78 | 327.26 | 0.05× | 0.04× |
+| `c_f64_y_a_96x64x96x48` | 45.23 | 759.85 | 1651.92 | 0.06× | 0.03× |
+| `c_f64_v_a_256x16` | 80.93 | 1350.51 | 2797.29 | 0.06× | 0.03× |
+| `c_f64_y_a_16x64x512x64` | 1096.99 | 16588.89 | 26921.58 | 0.07× | 0.04× |
+| `c_f64_y_s_1x1x256x64` | 859.50 | 12766.39 | 17616.29 | 0.07× | 0.05× |
+| `c_f64_y_s_4x2x32x64` | 76.84 | 1121.34 | 2507.19 | 0.07× | 0.03× |
+| `c_f64_a01_attention` | 54.12 | 713.65 | 1391.22 | 0.08× | 0.04× |
+| `c_f64_v_a_32x64` | 16.64 | 219.29 | 527.34 | 0.08× | 0.03× |
+| `c_f64_w_a_sdpa` | 14.79 | 179.54 | 168.46 | 0.08× | 0.09× |
+| `c_f64_y_a_64x64x256x64` | 457.88 | 5354.50 | 6325.15 | 0.09× | 0.07× |
+| `c_f64_y_s_1x4x128x64` | 574.85 | 5444.34 | 20043.48 | 0.11× | 0.03× |
+| `c_f64_y_a_256x32x256x32` | 196.82 | 1787.49 | 3401.44 | 0.11× | 0.06× |
+| `c_f64_y_a_64x64x32x64` | 32.07 | 256.66 | 741.54 | 0.12× | 0.04× |
+| `c_f64_y_s_2x2x32x64` | 73.10 | 576.02 | 2086.47 | 0.13× | 0.04× |
+| `c_f64_y_a_128x64x128x64` | 557.79 | 4385.59 | 4929.49 | 0.13× | 0.11× |
+| `c_f64_a02_attention_128` | 76.67 | 578.53 | 1059.02 | 0.13× | 0.07× |
+| `c_f64_y_s_1x8x64x32` | 74.83 | 553.20 | 1113.80 | 0.14× | 0.07× |
+| `c_f64_y_s_2x4x16x64` | 37.22 | 261.90 | 526.45 | 0.14× | 0.07× |
+| `c_f64_x_a_cross` | 214.67 | 1284.73 | 1496.39 | 0.17× | 0.14× |
+| `c_f64_x_a_causal` | 166.43 | 978.65 | 1218.53 | 0.17× | 0.14× |
+| `c_f64_x_a_sdpa_b2h4` | 32.94 | 171.19 | 172.56 | 0.19× | 0.19× |
+| `c_f64_y_a_64x32x16x32` | 5.38 | 22.52 | 33.90 | 0.24× | 0.16× |
+| `c_f64_y_s_2x2x64x32` | 125.18 | 497.56 | 849.58 | 0.25× | 0.15× |
+| `c_f64_x_a_16` | 18.38 | 17.97 | 29.77 | 1.02× | 0.62× |
+
+### Other problems over 4.5 µs whose time changed by more than 3% (17)
+
+All of these changed by `.minnctapersm 1` alone, or with the row clamp. Kernels under 4.5 µs are left out: they are mostly launch, and move by up to 10% with the container from one run to the next.
+
+| problem | now (µs) | submission (µs) | reference (µs) | now / submission | now / reference |
+|---|---|---|---|---|---|
+| `w_m_skinny` | 14.48 | 36.72 | 52.16 | 0.39× | 0.28× |
+| `c_f16_v_a_256x16` | 46.25 | 79.63 | 110.25 | 0.58× | 0.42× |
+| `c_f16_y_a_64x64x256x64` | 48.11 | 71.25 | 114.11 | 0.68× | 0.42× |
+| `x_m_100x50x70` | 4.55 | 6.05 | 6.06 | 0.75× | 0.75× |
+| `c_f16_y_s_4x2x32x64` | 7.44 | 9.41 | 9.26 | 0.79× | 0.80× |
+| `c_f16_x_a_causal` | 3.81 | 4.66 | 4.27 | 0.82× | 0.89× |
+| `c_f16_y_s_2x2x64x32` | 5.96 | 7.13 | 8.65 | 0.84× | 0.69× |
+| `c_f64_x_a_long_kv` | 5082.97 | 5569.48 | 10140.64 | 0.91× | 0.50× |
+| `v_a_32x64` | 10.00 | 10.92 | 22.57 | 0.92× | 0.44× |
+| `c_f16_y_a_32x64x64x64` | 5.08 | 5.36 | 5.69 | 0.95× | 0.89× |
+| `t_s_f16_causal_1x2x128x64` | 6.20 | 6.46 | 7.13 | 0.96× | 0.87× |
+| `v_m_deepk` | 9.34 | 9.65 | 9.78 | 0.97× | 0.96× |
+| `t_m_f16_100x70x50` | 4.68 | 4.83 | 4.94 | 0.97× | 0.95× |
+| `c_f16_x_a_48x80x40` | 8.99 | 8.70 | 13.99 | 1.03× | 0.64× |
+| `c_f16_y_a_128x64x128x64` | 6.41 | 6.19 | 7.55 | 1.04× | 0.85× |
+| `c_f16_v_a_rect` | 5.74 | 5.46 | 6.20 | 1.05× | 0.93× |
+| `x_a_cross` | 27.63 | 26.14 | 109.31 | 1.06× | 0.25× |
+
+### Slower than the reference on this GPU
+
+On the RTX 5090 no problem was more than 3% slower than the reference. On the L40S, in this run, 3 are, 2 of them over 4.5 µs. The short ones differ from run to run; `c_i32_m01_matmul_512` and `c_f64_x_r_big_unpinned` were there in each of 3 runs, and take the submission's time. They have not been looked into.
+
+| problem | now (µs) | submission (µs) | reference (µs) | now / submission | now / reference |
+|---|---|---|---|---|---|
+| `c_i32_m01_matmul_512` | 22.65 | 22.64 | 21.08 | 1.00× | 1.07× |
+| `u_p_expand` | 3.45 | 3.28 | 3.31 | 1.05× | 1.04× |
+| `c_f64_x_r_big_unpinned` | 217.17 | 217.20 | 210.74 | 1.00× | 1.03× |
+
+### How these were measured
+
+* **Time:** `modal run tools/gpu_runner.py --compiler "compile.py,<the submission's compile.py>,tools/reference.py" --rounds 4 --iters 100`. Each kernel is launched 100 times back to back after a warmup, with one wait at the end, and the time is per launch: the median of 9 such rounds. A problem's three compilers run one after another, in alternating order over 4 rounds, and each figure is the lowest of its 4.
+* **Same bits:** lane sharing changes which thread computes a value, never how. For each of the 50 problems it changed, `ptxsim` ran the new module and the module with sharing off (`--disable share`) and compared every output bit: 50 the same. All 382 kernels pass in the simulator with its checks on: no access outside a buffer, no shared memory read before it is written or without a barrier, no register read before it is written.
+* **Registers:** every module lane sharing changed was assembled and its SASS read for spills. No f32 module spills more than one register. 16 f64 modules spill, 12 of them the `--exact-f64` build, which the timings do not use.

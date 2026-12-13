@@ -1,11 +1,12 @@
 """The optional rewrites, each of which can be switched off by name:
 
-    python compile.py --disable share+fma kernel.ir.json       (or PTXC_DISABLE=share,fma)
-    python compile.py --enable hint kernel.ir.json             (or PTXC_ENABLE=hint)
+    python compile.py --disable share+batch kernel.ir.json       (or PTXC_DISABLE=share,fma)
+    python compile.py --enable name kernel.ir.json             (or PTXC_ENABLE=name)
 
 With no switch given the compiler is the one the timings measure. The switches are for
 measuring what each rewrite is worth (tools/gpu_runner.py races two settings on one GPU), and
-for the fallback: a kernel whose lowering fails with them on is lowered again with them off.
+for the fallback: a kernel whose lowering fails with them on is lowered again with all of them
+off (compile_file).
 """
 
 from __future__ import annotations
@@ -15,13 +16,14 @@ from contextlib import contextmanager
 
 REWRITES = {
     "share": "work the lanes of a warp repeat, done by one lane and passed to the others (lanes.py)",
-    "place": "a rasterized Tile's cells numbered row by row when that gives lanes work to share",
-    "hint": ".minnctapersm 1 for a launch that fits the GPU in one wave",
+    "scan": "what a trip derives from a running max the lanes share, worked out by one lane (lanes.py)",
+    "batch": "the loads of shared loops issued in batches, ahead of the arithmetic that uses them (lanes.py)",
+    "place": "a Tile's cells numbered so that the lanes with work to share are neighbours (lanes._placement)",
+    "hint": ".minnctapersm 1 for a launch of a few blocks, when no lanes share work",
+    "guard": "a Select among loads made for it alone reads only the element it selects (lower._select_load)",
 }
 # Rewrites that stay off unless asked for (compile.py --enable): measured, and not a gain.
-#   hint  over 347 problems on an L40S it is 0.99x the time: w_m_skinny takes 0.39x and
-#         c_f16_v_a_256x16 0.58x, but a01 takes 1.38x and x_a_long_kv 1.25x.
-OFF_BY_DEFAULT = frozenset({"hint"})
+OFF_BY_DEFAULT: frozenset[str] = frozenset()
 
 _off: set[str] = set(OFF_BY_DEFAULT)
 

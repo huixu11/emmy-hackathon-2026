@@ -9,6 +9,8 @@ python tools/run_problems.py                     # the 15 open problems on the G
 python tools/run_problems.py --dir tests/problems   # 332 extra hidden-set-style problems
 python tools/run_packed.py                       # 23 with bf16 or bool buffers
 python -m unittest discover -s tests             # offline: every kernel compiles
+python tools/simulate.py                         # offline: run the PTX in ptxsim, with its checks
+modal run tools/gpu_runner.py --iters 100        # a rented GPU, now the hackathon's runner is gone
 ```
 
 Results on the runner (RTX 5090): **15/15 open problems**, all five categories, **332/332** of
@@ -18,6 +20,11 @@ and f16 / bf16 matmuls and f16 attention on tensor cores ([Tensor cores](#tensor
 f32 outputs match numpy bit for bit. Kernel speed is on par with Emmy's own CUDA path or
 better: a geometric mean of 0.84x its time over the 147 f32 problems that have a reference
 time (see [Performance](#performance)).
+
+Since the hackathon the compiler has gained [lane sharing](#lanes-that-share-work-lanespy): the
+lanes of a warp compute each attention score once between them. On an NVIDIA L40S the 32 f32
+attention problems take 0.20x the reference's time, against 0.55x for the submission, with
+the same output bits ([After the hackathon](#after-the-hackathon-an-l40s)).
 
 The translation is ours end to end. Emmy is used only to deserialize the IR (`Graph.from_dict`);
 nothing goes through Emmy's renderer, `nvcc`, or another compiler.
@@ -30,6 +37,7 @@ lower.py    plan      lay out every shared array (static symbols, or one dynamic
             prologue  ld.param + cvta.to.global for each parameter, in meta.json's arg_order
             walk      one visit_<Statement> per IR statement, emitting PTX as it goes
 loops.py              each loop unrolled, counted or prefetching (methods of the same walk)
+lanes.py              work a warp's lanes repeat, done by one lane and passed on; cold blocks
 cse.py                drop recomputed rcp.rn / div.rn / sqrt.rn, which ptxas keeps
 vectorize.py          merge runs of scalar loads into .v2/.v4 loads where alignment is proven
 ptx.py      render    .version/.target, shared declarations, .entry signature, .reg counts, body
@@ -40,6 +48,8 @@ ptx.py      render    .version/.target, shared declarations, .entry signature, .
 | `kernel.py` | Load the IR, the buffer table, scalar constants and the launch contract (`arg_order`, grid x block, `smem_bytes`). |
 | `lower.py` | Translate statements: launch geometry, memory, barriers, cross-thread combines. |
 | `loops.py` | The shape of each loop (unrolled, counted, a branch, prefetching), the accumulators a loop seeds, and the copies that always equal them. |
+| `lanes.py` | Find the work the lanes of a warp repeat, have one lane do it and pass it on through shared memory; number the Tile's cells to suit; issue loads in batches. |
+| `options.py` | The optional rewrites by name, for `--disable` and `--enable`. |
 | `irtree.py` | Walk the IR tree: every node, the names a subtree uses or defines, a body's statements. |
 | `index.py` | Compile integer index expressions, predicates and addresses. |
 | `facts.py` | Track a known range and divisor for every index register. |
@@ -150,6 +160,10 @@ with the same grouped swizzle Emmy schedules, so CTAs stay where the IR expects 
 The bounds guard is not in the IR. When the launch carries more threads than the tile has
 cells (`p00`: 64 cells, 256 threads), the extra threads branch to the exit. `lane`
 (`tid & 31`) and `warp` (`tid >> 5`) are defined only if the body uses them.
+
+Row-major is the default, not a rule: where the body lets any thread run any cell, the cells
+are numbered in the axis order that gives lanes the most work to share
+([Lanes that share work](#lanes-that-share-work-lanespy)).
 
 ## Loops and accumulators
 
@@ -305,6 +319,110 @@ barrier. Every thread then reads entry 0. The combine program is the same as the
 branch around the body, and around the `else` when there is one. `Select` (a value chosen by a
 coordinate predicate: causal masks, the tail of a split reduction) is a chain of `selp`, one per
 branch whose predicate the facts leave open; a settled one costs nothing.
+
+A `Select` whose candidates are all loads of one input, made for it alone, selects the index
+instead and loads once (`_select_load`, added after the hackathon). The IR loads every
+candidate first, and one that is not chosen may lie outside its buffer: `roll(x, 7)` reads
+`x[i - 7]` and `x[i + n - 7]`, one of them out of range for every `i`. Emmy's CUDA reads
+both. The simulator's bounds check found it; a GPU returns whatever is next to the buffer
+and the result is right, until the buffer ends at the edge of a mapping.
+
+## Lanes that share work (`lanes.py`)
+
+Added after the hackathon. Emmy's attention Tile gives a thread a few output columns of a few
+query rows, and under `for key` every thread computes those rows' scores `q[row] . k[key]`.
+The threads that hold one row are neighbours in a warp, so a warp computes each score 16 or
+32 times. One lane can compute it and pass it on. Blocking the keys this way is the winning
+entry's idea (see [After the hackathon](#after-the-hackathon-an-l40s)); here it changes no
+result bit.
+
+**What lanes share.** Thread `l` of a block holds cell `ctaid * block + l`, so an axis whose
+stride in the cell numbering is a multiple of G has one coordinate on each aligned group of G
+lanes. `lane_groups` follows that through the body: a value computed from shared values is
+shared, and a load is when its index is and the kernel never writes the buffer. A top-level
+loop's body then splits into a *shared* part (pure, shared by a group of at least 4 lanes,
+reading nothing the loop carries from trip to trip, and at least 16 statements a trip) and
+the rest.
+
+**Blocks of G trips.** In place of G trips that each compute everything:
+
+```
+for key:                                    in blocks of G keys:
+    s = q[row] . k[key]      (every lane)       lane r: s = q[row] . k[key0 + r]; store s
+    softmax update with s                       bar.warp.sync
+    out[col] += w * v[key, col]                 for each key of the block:
+                                                    s = lane (key - key0)'s; the same update
+```
+
+Each lane has a slot in static shared memory (`sh_lanes`) for what the rest reads of the
+shared part. The slots are as wide as the widest loop needs, found by lowering the kernel
+once, and a kernel is left alone when it uses shared memory itself, when a slot would pass
+64 values, or when the slots would pass 48 KiB. Every value is computed by the instructions
+it had before and folded in the same order, so results are the same bit for bit; a lane
+just computes a sixteenth or a thirty-second of the dot products.
+
+**The replay.** What is left per key is online softmax: a running max `m`, and two
+exponentials of it, `exp(m - max(m, s))` and `exp(s - max(m, s))`. `m` is folded from shared
+scores only, so every lane's `m` is the same, and the two exps are too, but they depend on
+the trips before and cannot go into the shared part. A fold like that is cheap to run twice.
+Once a block's scores are in their slots, every lane folds them in order, and lane `r` keeps
+`m` as it was before trip `r`. With it lane `r` computes its own trip's two exps and stores
+them in a second part of its slot. What every lane still does per key is a multiply and an
+fma per output value (`_scan_split`). A `multiply` and the `add` that takes it are one fma
+before and after: the split never parts them, or rounding would change.
+
+`a01_attention` in the simulator: 43786 instructions a thread become 4557, with the same
+output bits.
+
+**Loads in batches.** With the arithmetic gone, a shared loop is a row of loads, and how
+ptxas schedules them decides its time. What we measured on sm_89, reading SASS:
+
+* ptxas orders the instructions of a basic block itself, whatever order the PTX has, and
+  tends to put a load right before its first use. The warp then waits about 30 ns for each
+  "load, then use" in turn, where loads issued together would overlap.
+* ptxas moves a load down past a conditional branch when only one side uses the value, so a
+  never-taken branch alone does not keep loads ahead of it.
+* It hoists a loop's unchanging `ld.global.nc` loads (the query row) out of the loop when it
+  has registers, and they then hold registers through the whole loop. `ld.volatile` stops
+  that, and is slower on the GPU (`y_s_1x4x128x64` 11.8 -> 42 us), so it is not used.
+* `bar.warp.sync` assembles to nothing.
+
+So the shared stages issue loads a batch ahead, behind a *gate*: a conditional branch that is
+never taken. It tests the low word of a buffer's address, which is even, against an odd
+constant, a different one at each gate, or ptxas folds the gates into one. The branch goes
+to a *cold block* after the kernel's `ret`, which adds up one register of every load since
+the last label or branch and stores the sum. The loaded values are now needed on both sides
+of the gate, so the loads stay ahead of it and are issued together:
+
+```
+loads of units 0 .. n-1 | unit 0, loads of unit n | unit 1, loads of unit n+1 | ...     ( | a gate)
+```
+
+`n` is what fits in registers: 136, less the loop's accumulators and the values the replay
+holds, over the values a unit loads (`Plan.held`). Near the 255 registers a thread has,
+ptxas spills, and by hundreds of registers on a small change, so the budget is set where
+the 25 shared f32 attention kernels assemble without spilling. Only loads of f32 inputs are
+batched: f64 kernels are bound by their arithmetic, and spilled. A gate with no load to hold
+is dropped (`_cold_blocks`).
+
+**Which cell a thread runs.** While a Tile's cells do not meet (plain statements, no `lane`
+or `warp`), which thread runs which cell is free. Emmy numbers attention's cells (row block,
+column block, row, column), and a row's 32 columns lie in two blocks: groups of 16. The
+compiler tries every order of the axes, up to 5 axes, and takes the one with the largest
+group for the loops there are to share; numbered (row block, row, column block, column) a
+row fills a warp (`_placement`). A rasterized Tile is numbered row by row for the same reason.
+
+Each step has a switch, for measuring it (`python compile.py --disable share`, `scan`,
+`batch`, `place`; `ptxc/options.py`), and so do the two rewrites outside lane sharing, `hint`
+and `guard`. If lowering fails with any of them on, the kernel is lowered again with all of
+them off, and a line on stderr says so.
+
+**What it does not reach.** Seven of the 32 f32 attention problems share nothing. Four split
+the keys across threads and combine with a `WarpShuffle`: the lanes of a warp hold different
+keys of one output, and have no work alike. In three (`x_a_cross`, `v_a_32x64`,
+`y_a_16x64x512x64`) a thread holds 3 output columns, so a row has 11 or 22 cells, and no
+aligned group of lanes holds one row. Kernels that use shared memory themselves (the
+tensor-core ones) are left alone.
 
 ## f32 math (`fmath.py`)
 
@@ -609,6 +727,91 @@ problems the geometric mean stayed at 0.85x. Moving each inner product down to j
 the softmax update that uses it, a source order ptxas might follow, was tried and dropped: it
 helped `w_a_512x64` (169 -> 154 us) and slowed `x_a_causal` and `y_a_64x64x256x64`.
 
+### After the hackathon: an L40S
+
+The organizers' [write-up](https://kernelspace.substack.com/p/can-you-beat-nvcc-with-a-rust-ptx)
+names the two winning compilers,
+[shubham-jadhav-FiatLux/emmy-ptx-compiler](https://github.com/shubham-jadhav-FiatLux/emmy-ptx-compiler)
+and [N00bcak/emmy-hackathon-2026](https://github.com/N00bcak/emmy-hackathon-2026): 1.34x and
+1.24x faster than the organizers' nvcc build on the 257 hidden tests. It also says where that
+came from: "shared work across lanes, re-tiled attention, fused sibling loops", changes to
+the schedule, without which the two were 1.01x and 1.02x. ptxc as submitted kept Emmy's
+schedule (the one exception: accumulators that always hold equal values, computed once), and
+every thread computed every attention score.
+
+The largest of those changes is what the first winner's design notes call lane blocking: in
+a block of keys, each lane of a group computes the scores of one key, and all lanes then
+fold every key. ptxc now does this too ([Lanes that share work](#lanes-that-share-work-lanespy)),
+and numbers a Tile's cells so that a row fills a warp. One choice differs. The winner
+updates the softmax once per block of keys, which is less arithmetic and rounds differently.
+ptxc keeps the update per key, as the IR has it, and shares its exponentials by a replay, so
+the outputs are the same bits with sharing on and off. That is what lets the simulator check
+the rewrite exactly.
+
+The hackathon's runner is gone, so these are from an NVIDIA L40S (sm_89) rented from Modal:
+`compile.py` now, the submission (commit 5e09eb8) and the reference taking turns in one
+container, each figure the lowest of 4 rounds of 100 launches.
+
+| problem | submission | now | reference |
+|---|---|---|---|
+| a01_attention | 41.5 us | 6.0 us | 79.9 us |
+| a02_attention_128 | 28.0 us | 4.8 us | 31.4 us |
+| w_a_512x64 | 199.5 us | 22.7 us | 380.0 us |
+| w_a_sdpa | 23.4 us | 7.0 us | 49.3 us |
+| v_a_rect | 32.3 us | 8.5 us | 38.1 us |
+| x_a_long_kv | 1152.3 us | 97.5 us | 1977.3 us |
+| x_a_causal | 20.4 us | 8.6 us | 24.7 us |
+| y_s_1x1x256x64 | 98.6 us | 43.2 us | 289.9 us |
+| y_a_16x64x512x64 (not shared) | 228.3 us | 221.5 us | 432.7 us |
+| c_f64_a01_attention | 713.7 us | 54.1 us | 1391.2 us |
+| w_m_skinny (the hint) | 36.7 us | 14.5 us | 52.2 us |
+| geometric mean of time / reference, 32 f32 attention problems | 0.55x | 0.20x | 1.00x |
+| geometric mean of time / reference, all 147 f32 problems with a reference | 0.86x | 0.68x | 1.00x |
+| geometric mean of time / reference, all 336 with a reference | 0.86x | 0.66x | 1.00x |
+
+All 347 problems pass with both. Lane sharing changed the PTX of 50 problems (25 f32 and 25
+f64 attention), and for each of them the simulator's outputs with and without sharing are the
+same bits. The steps, the first three each raced against the one before on the 24 or 25
+attention problems they apply to:
+
+1. Scores shared, one lane a key (`share`): `a01` 41.5 -> about 19 us.
+2. The replay, which takes the two exps out of every trip (`scan`), and loads in batches
+   behind gates with cold blocks (`batch`): together 0.69x the time of step 1 over 24
+   attention problems; `a01` 19.7 -> 8.0 us, `w_a_512x64` 88.4 -> 31.1 us.
+3. Cells numbered so a row fills a warp, groups of 32 where Emmy's order gives 16 (`place`):
+   0.94x over 25; `a01` 7.8 -> 6.0 us, `w_a_512x64` 31.2 -> 22.9 us.
+
+4. `.minnctapersm 1` for launches of at most 16 blocks whose lanes share nothing (`hint`).
+   The write-up lists it under what nvcc does not do: ptxas holds registers back so that
+   several blocks fit a multiprocessor, and with few registers it issues one load at a time.
+   With the hint the highest register of `w_m_skinny` (1 block) goes from R37 to R205, and
+   its time from 36.7 to 14.5 us, with the same 272 instructions. Over the problems of more than 4 us that share no
+   lanes it gave 0.94x the time with 1 block, 0.91x with 2 to 4, 0.98x with 5 to 16, and
+   1.00x to 1.03x with 17 to 128, so 16 is the limit. Shared loops keep their own register
+   budget: with the hint they took 1.00x to 1.02x.
+
+What did not work: a gate without a cold block (ptxas moves the loads past it, and the gate
+then only stops ptxas's own pipelining: `a02` 4.9 -> 5.5 us); `ld.volatile` to keep the
+query's loads in the loop (7% slower over the 25); the hint on every launch of up to 128
+blocks (0.99x over all problems, with about ten kernels 5% to 13% slower).
+
+How this compares with the winners is not measured. Their figures are on the hidden tests
+and the RTX 5090; ptxc's 0.66x of the reference's time (1.52x faster) is over 336 of our own
+problems on an L40S. The first winner's notes give `a01` as 15 -> 7.2 us with lane blocking on
+the hackathon's runner, where ptxc's submission took 41.6 us; ptxc now takes 6.0 us on the
+L40S, where the submission takes 41.5 us. The problem sets, the GPUs and the baselines
+differ, so none of this ranks the compilers. A race would: `tools/gpu_runner.py --compiler a,b`
+takes any script that prints PTX for an IR file.
+
+The winner's notes list more schedule changes than ptxc has: a softmax update per block, a
+key's dot product split across lanes when keys are stored row by row, reductions split across
+the lanes that share them, idle threads put to work, sibling loops fused. The first three
+change the order of a sum, and so its rounding, which ptxc has not done so far.
+
+Two problems over 4.5 us are more than 3% slower than the reference on the L40S, where none
+was on the RTX 5090: `c_i32_m01_matmul_512` (1.07x) and `c_f64_x_r_big_unpinned` (1.03x).
+Both take the submission's time. They have not been looked into.
+
 ## Testing
 
 * `tools/run_problems.py` runs `submit.py`'s exact check (compile with `compile.py`, assemble,
@@ -648,7 +851,27 @@ helped `w_a_512x64` (169 -> 154 us) and slowed `x_a_causal` and `y_a_64x64x256x6
   every problem compiles to its meta.json launch contract, gives the same PTX on every run
   (nothing may depend on Python's string hashing), and assembles with `ptxas` when one is found;
   bad input stops the compiler with a message; `cse.py` merges a repeat and keeps one whose
-  source changed or that follows a label.
+  source changed or that follows a label. For lane sharing: a row fills a warp, the slots fit
+  static shared memory, every gate keeps a load, switching `share` off leaves no trace, and
+  two attention kernels give the same bits in the simulator with each rewrite off in turn.
+  For the other rewrites: which launches get `.minnctapersm`, a `roll` that reads only inside
+  its buffer, and a rewrite that fails being left out. The tests set `PTXC_STRICT=1`, so on
+  the repo's own kernels a rewrite that fails is a failure, not a fallback.
+* `ptxsim/` (added after the hackathon) runs a module's PTX without a GPU: every thread of
+  the launch on numpy, the outputs compared with `expected.npz` (`python tools/simulate.py`).
+  It shares no code with ptxc. It also reports what a GPU leaves undefined and a run on a
+  GPU may never show: an access outside a buffer or misaligned, shared memory read before it
+  is written or while a `cp.async` fills it, shared accesses no barrier orders, a shuffle
+  from an absent lane, a register read before it is written. All 382 kernels pass in it.
+  It found two kinds of read outside a buffer, both harmless on the runner and both fixed:
+  fragment reads past the last row of an operand in f16 attention on tensor cores (now
+  clamped), and the candidates a `roll` loads and does not select (now one load at the
+  selected index). `--stats` counts the instructions a thread executes, which is work, not
+  time.
+* `tools/gpu_runner.py` (added after the hackathon) runs problems on a GPU rented from Modal
+  as `submit.py` ran them on the organizers' runner, and races several compilers in one
+  container: `--compiler "compile.py,compile.py --disable batch,tools/reference.py"`.
+  `tools/reference.py` is Emmy's CUDA through NVRTC.
 * The fifth batch (`z_*`) takes powers by constants: `x ** 2`, `** -2`, `** -0.5`, `** 0.5`,
   `** 2.2` and `** 3` (the last three on 2^18 elements), the mean of `x ** 1.5`, and RMS and
   L2 norms written with `x.pow(2)`. `tools/pow_sweep.py` runs 27 exponents on the GPU, with
@@ -665,5 +888,10 @@ helped `w_a_512x64` (169 -> 154 us) and slowed `x_a_causal` and `y_a_64x64x256x6
   block-scaled fp4 and byte-slab loads are not implemented either.
 * f8 and other narrow dtypes are not supported; f64 is computed in f32 unless `--exact-f64`
   is given, and f64 transcendental functions are computed in f32 either way (above).
+* Lane sharing needs a row of the Tile on an aligned group of lanes. Kernels that split the
+  keys across threads, and those where a thread holds 3 output columns, share nothing (7 of
+  the 32 f32 attention problems): `y_a_16x64x512x64` takes 221.5 us, the submission's 228.3.
+  f64 loads are not batched. The register budget of the batches was set on sm_89 with one
+  ptxas.
 * An unknown statement, op or dtype stops the compiler with a message on stderr and a nonzero
   exit, and never produces wrong PTX silently.

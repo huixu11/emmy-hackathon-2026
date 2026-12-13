@@ -21,11 +21,32 @@ the results are the same bit for bit; a lane just computes a sixteenth of the do
 Which values the lanes of a group agree on comes from the Tile: lane l holds cell
 `ctaid * block + l`, and an axis whose stride is a multiple of G has one coordinate throughout
 each aligned group of G lanes (`lane_groups`).
+
+The rest can give up more. Online softmax keeps a running max m of the scores, and each key
+takes two exponentials of it, `exp(m - max(m, s))` and `exp(s - max(m, s))`: the same two on
+every lane of the group, since m is folded from shared values only. Such a fold is cheap to
+*replay*: once the scores of a block are in their slots, each lane folds them in order, and
+lane r keeps a copy of m as it was before trip r. With that copy it works out what its own
+trip derives from m (the exponentials), and stores it in a second part of its slot:
+
+    lane r: s = ...; store s                  (the shared part, as above)
+    for each key j of the block:              (the replay)
+        lane j: mine = m
+        m = max(m, lane j's s)
+    lane r: alpha, beta from mine and s; store them          (r's own trip)
+    for each key of the block:                (what is left: two multiplies and an fma a value)
+        alpha, beta = that lane's; l = l * alpha + beta; out[col] = out[col] * alpha + v * beta
+
+Lane r's copy went through the folds of trips 0 .. r-1 in the loop's own order, so it is the
+value the trip would have read, and again every result is the same bit for bit (`_scan_split`).
 """
 
 from __future__ import annotations
 
+import itertools
 import math
+import re
+from collections import Counter
 from dataclasses import dataclass
 
 from emmy.compiler.ir.stmt.blocks import Cond, Loop, StridedLoop
@@ -35,14 +56,20 @@ from . import dtypes as dt
 from . import options
 from .facts import Fact
 from .index import Lin
-from .irtree import defines, names_used, reads, statements, straight_line, string_leaves, walk
-from .ptx import vector
+from .irtree import defines, names_defined, names_used, reads, statements, straight_line, string_leaves, walk
+from .ptx import Instr, address, register_class, vector
 
 _MIN_LANES = 4          # a group smaller than this is not worth a store, a barrier and a load
+_MAX_ORDERED = 5        # Tile axes at most whose orders are all tried (_placement)
 _MIN_SHARED_WORK = 16   # nor is a shared part of fewer statements a trip, inner loops unrolled
-_SLOT = 16              # f32 values in a lane's slot: the most it may pass on per trip
+_MAX_SLOT = 64          # f32 values in a lane's slot at most: what it may pass on per trip
 _MAX_BYTES = 48 * 1024  # of static shared memory, all a block may declare
+_REGISTER = re.compile(r"%[a-z]+\d+")
 _LANES = "__lanes"      # the name, among the shared arrays, of the slots
+_ROOM = 136             # registers for a shared loop's accumulators and the values its loads hold ahead
+# Ops of an instruction or two: a lane's own trip must hold more than these to be worth a replay.
+_CHEAP = {"add", "subtract", "multiply", "maximum", "minimum", "negative", "abs", "relu", "square", "where",
+          "bitwise_and", "bitwise_or", "bitwise_not"} | dt.COMPARISONS
 
 
 def lane_groups(body, axis_groups: dict[str, int], readonly) -> dict[str, int]:
@@ -96,9 +123,31 @@ def lane_groups(body, axis_groups: dict[str, int], readonly) -> dict[str, int]:
     return groups
 
 
+def cell_strides(extents: list[int], order=None) -> list[int]:
+    """How far apart in the cell numbering the neighbours along each axis are, when the cells
+    are numbered with the axes in `order` from slowest to fastest (None: as they stand)."""
+    strides, step = [0] * len(extents), 1
+    for i in reversed(order if order is not None else range(len(extents))):
+        strides[i] = step
+        step *= extents[i]
+    return strides
+
+
 def _strings(stmt) -> set[str]:
     """Every string a statement holds: the names it mentions, among others."""
     return {leaf for node in walk(stmt) for leaf in string_leaves(node)}
+
+
+@dataclass
+class Scan:
+    """The rest of a trip, split again (_scan_split)."""
+    folds: list[str]    # accumulators folded from shared values alone: every lane replays them
+    replay: list        # their folds
+    own: list           # what a lane runs for its own trip, on its copy of them as the trip finds them
+    final: list         # what is left for every lane to run for every trip
+    slots: list[list[str]]   # the names `final` reads from each value a lane stores of its own trip
+    base: int           # where in a lane's slot those values start, in f32
+    first: list[int]    # the slots of the shared part's values that `final` still reads
 
 
 @dataclass
@@ -108,19 +157,44 @@ class Plan:
     rest: list          # the statements every lane runs for every trip
     slots: list[list[str]]   # the names the rest reads from each slot of a lane's values
     trips: int
+    scan: Scan | None = None
+    held: int = 0       # values the loads of a stage may hold in registers ahead of their use
+
+
+def _width(n: int) -> int:
+    """f32 values stored for n: a power of two, so that they go in whole vectors."""
+    return 1 << (n - 1).bit_length()
+
+
+def _fma_pairs(stmts) -> set[tuple[int, int]]:
+    """(product, fold) for each multiply a list of statements has directly before the add that
+    folds it: the two that lower.py contracts into one fma (_is_fma_pair), by shape alone."""
+    return {(id(a), id(c)) for a, c in zip(stmts, stmts[1:])
+            if isinstance(a, Assign) and a.op.name == "multiply" and isinstance(c, Accum) and c.op.name == "add"
+            and c.value == a.name}
+
+
+def _keeps_pairs(body, *parts) -> bool:
+    """Whether splitting `body` into `parts` leaves every contraction as it was: a product and
+    its fold in one part, and no product next to a fold it was not next to before."""
+    before = _fma_pairs(body)
+    where = {id(s): k for k, part in enumerate(parts) for s in part if not isinstance(s, Let)}
+    return (all(_fma_pairs(part) <= before for part in parts)
+            and all(where.get(a) == where.get(c) for a, c in before))
 
 
 class Lanes:
     """Lane sharing: methods of KernelLowering."""
 
-    def _lane_axis_groups(self, tile, extents: list[int], rasterized: set[int]) -> dict[str, int]:
-        """For each Tile axis, the aligned lane group that holds one coordinate of it. A
-        rasterized pair of axes is decoded together from the cell id over the later axis's
-        stride (_decode_cell), so both are alike wherever that quotient is."""
+    def _lane_axis_groups(self, tile, extents: list[int], rasterized: set[int], order=None) -> dict[str, int]:
+        """For each Tile axis, the aligned lane group that holds one coordinate of it, with the
+        cells numbered in `order` (cell_strides). A rasterized pair of axes is decoded together
+        from the cell id over the later axis's stride (_decode_cell), so both are alike
+        wherever that quotient is."""
         block = self.kernel.block
         if block is None or self.kernel.launched_threads is None:
             return {}
-        strides = [math.prod(extents[i + 1:]) for i in range(len(extents))]
+        strides = cell_strides(extents, order)
         groups = {}
         for i, axis in enumerate(tile.axes):
             stride = strides[max(rasterized)] if i in rasterized else strides[i]
@@ -128,26 +202,35 @@ class Lanes:
             groups[axis.name] = 32 if extents[i] == 1 else math.gcd(stride & -stride, block & -block, 32)
         return groups
 
-    def _tile_lane_groups(self, tile, extents: list[int], raster) -> dict[str, int]:
-        return lane_groups(tile.body, self._lane_axis_groups(tile, extents, set(raster[:2]) if raster else set()),
+    def _tile_lane_groups(self, tile, extents: list[int], raster, order=None) -> dict[str, int]:
+        return lane_groups(tile.body, self._lane_axis_groups(tile, extents, set(raster[:2]) if raster else set(), order),
                            self._readonly)
 
     def _readonly(self, buffer: str) -> bool:
         """An input the kernel never writes."""
         return buffer not in self.shared and buffer in self.kernel.buffers and not self.kernel.buffers[buffer].is_output
 
-    def _row_major_shares(self, tile, extents: list[int]) -> bool:
-        """Whether numbering a rasterized Tile's cells row by row gives the lanes work to share
-        that they do not have as it is. The cells must not meet: only plain statements, and no
-        thread's own lane or warp number."""
+    def _placement(self, tile, extents: list[int], raster):
+        """(raster, order): how to number the Tile's cells so that lanes have the most work to
+        share. `raster` is the numbering the Tile would have otherwise (_raster_pair, or None
+        for row by row, the last axis fastest); `order` is None for that, or the axes from
+        slowest to fastest. Which thread runs which cell is free while the cells do not meet:
+        only plain statements, and no thread's own lane or warp number.
+
+        Rasterized, a row's cells sit on lanes a group apart; row by row they are neighbours.
+        And with the axes a shared loop reads slowest, the lanes that have its work alike are
+        the most there can be: attention's Tile is (row block, column block, row, column), a
+        row's 32 columns lie in two blocks, and only numbered (row block, row, column block,
+        column) do they fill a warp."""
         if not options.on("share") or not options.on("place") or set(self.shared) - {_LANES}:
-            return False
+            return raster, None
         plain = (Assign, Accum, Let, Init, Select, Load, Write, Loop, StridedLoop, Cond)
         if any(not isinstance(stmt, plain) for stmt in statements(tile.body)) or {"lane", "warp"} & names_used(tile.body):
-            return False
-        rows = self._tile_lane_groups(tile, extents, None)
+            return raster, None
 
-        def groups_of(groups: dict[str, int]) -> list[int]:
+        def shared(raster, order) -> int:
+            """The smallest lane group among the loops there are to share; 0 with none."""
+            groups = self._tile_lane_groups(tile, extents, raster, order)
             found = []
             for top in tile.body:
                 if not isinstance(top, Loop):
@@ -156,9 +239,17 @@ class Lanes:
                     needs = reads(inner) if isinstance(inner, Loop) and inner.seed else None
                     if needs is not None:
                         found.append(min([groups.get(n, 1) for n in needs - {top.axis.name}] + [32]))
-            return found
-        now, then = groups_of(self._lane_group), groups_of(rows)
-        return bool(then) and min(then) >= _MIN_LANES and (not now or min(now) < min(then))
+            return min(found, default=0)
+        best, score = (raster, None), shared(raster, None)
+        axes = range(len(extents))
+        orders = [None] if raster is not None else []
+        if score < 32 and len(extents) <= _MAX_ORDERED:
+            orders += [o for o in itertools.permutations(axes) if o != tuple(axes)]
+        for order in orders:
+            now = shared(None, order)
+            if now >= _MIN_LANES and now > score:
+                best, score = (None, order), now
+        return best
 
     def _share_plan(self, loop) -> Plan | None:
         """How to share `loop`'s repeated work across lanes, or None when there is none to share
@@ -241,9 +332,83 @@ class Lanes:
         slots: dict[tuple, list[str]] = {}
         for name in passed:
             slots.setdefault(tokens.get(name, ("name", name)), []).append(name)
-        if len(slots) > _SLOT or self.kernel.block * _SLOT * 4 > _MAX_BYTES:
+        if len(slots) > self._slot() or not _keeps_pairs(body, shared, rest):
             return None
-        return Plan(lanes, shared, rest, list(slots.values()), trips)
+        plan = Plan(lanes, shared, rest, list(slots.values()), trips)
+        if options.on("scan"):
+            plan.scan = self._scan_split(body, var, plan, carried, bool(loop.seed))
+        # Every lane keeps the loop's accumulators in registers, and its copy of those it
+        # replays.
+        plan.held = max(0, _ROOM - len(carried) - (len(plan.scan.folds) if plan.scan else 0))
+        return plan
+
+    def _scan_split(self, body, var: str, plan: Plan, carried: set[str], seeded: bool) -> Scan | None:
+        """Split the rest of a trip into the folds every lane replays, what a lane then works
+        out for its own trip, and what is left; None when no such split pays.
+
+        A fold `a <- op(a, x)` can be replayed when x is alike on the lanes of the group (a
+        value of the shared part, or one from outside the loop), which keeps a alike too. What
+        a trip derives from such accumulators and such values alone is alike as well: the lane
+        that computed the trip's shared part computes that too, on a copy of the accumulators
+        as they were before the trip, and the others read it. No statement left for every
+        lane may read a replayed accumulator, which by then holds its value after the block.
+        """
+        groups, rest, lanes = self._lane_group, plan.rest, plan.lanes
+        if any(reads(s) is None for s in rest):
+            return None
+        given = {name for names in plan.slots for name in names}
+        written = Counter(name for s in statements(body) for name in names_defined(s))
+        products = {a for a, _ in _fma_pairs(rest)}
+
+        def outside(name: str) -> bool:
+            return name not in carried and self.scopes.find(name) is not None and groups.get(name, 1) >= lanes
+
+        folds = {s.name: s for s in rest
+                 if isinstance(s, Accum) and not s.base and written[s.name] == 1 and s.op.identity is not None
+                 and dt.dtype(s.dtype).reg == "f32" and groups.get(s.name, 1) >= lanes
+                 and (s.value in given or outside(s.value))}
+        while folds:
+            alike = given | set(folds) | {var}
+            own: list = []
+            for s in rest:
+                if isinstance(s, (Assign, Select, Let)) and id(s) not in products and written[s.name] == 1 \
+                        and all(n in alike or outside(n) for n in reads(s)):
+                    own.append(s)
+                    alike.add(s.name)
+            chosen = {id(s) for s in own if not isinstance(s, Let)}
+            stale = {n for s in rest if id(s) not in chosen and not (isinstance(s, Accum) and s.name in folds)
+                     for n in reads(s) if n in folds}
+            if not stale:
+                break
+            for name in stale:
+                del folds[name]
+        if not folds or not any(isinstance(s, Assign) and s.op.name not in _CHEAP for s in own):
+            return None
+        replay = list(folds.values())
+        taken = {id(s) for s in own} | {id(s) for s in replay}
+        mine = [s for s in rest if id(s) in taken]
+        final = [s for s in rest if id(s) not in chosen and not (isinstance(s, Accum) and s.name in folds)]
+        if not _keeps_pairs(rest, replay, final) or not _keeps_pairs(rest, mine, final):
+            return None
+        used = set().union(*[reads(s) for s in final]) if final else set()
+        passed = [s.name for s in own if not isinstance(s, Let) and s.name in used]
+        if not passed or any(not self._passes_as_f32(name, body) for name in passed):
+            return None
+        # Equal values take one slot: with the accumulators that are equal (two columns' copies
+        # of a row's max) and the shared part's equal values numbered alike.
+        same = self._equal_accumulators(body) if seeded else {}
+        start = {name: ("slot", k) for k, names in enumerate(plan.slots) for name in names}
+        start.update({s.name: ("carried", same.get(s.name, s.name)) for s in straight_line(body) if isinstance(s, Accum)})
+        tokens = _tokens(mine, start)
+        slots: dict[tuple, list[str]] = {}
+        for name in passed:
+            slots.setdefault(tokens[name], []).append(name)
+        base = _width(len(plan.slots))
+        base += -base % min(_width(len(slots)), 4)
+        if base + _width(len(slots)) > self._slot():
+            return None
+        first = [k for k, names in enumerate(plan.slots) if used & set(names)]
+        return Scan(list(folds), replay, mine, final, list(slots.values()), base, first)
 
     def _passes_as_f32(self, name: str, body) -> bool:
         """Whether `name` is held in an f32 register (f32, or a narrower or wider float held as
@@ -262,7 +427,6 @@ class Lanes:
         body, var, G = loop.body, loop.axis.name, plan.lanes
         if loop.seed:
             self._merged[id(body)] = self._seed_accumulators(body, self._equal_accumulators(body))
-        width = 1 << (len(plan.slots) - 1).bit_length()  # f32 values a lane stores, a power of two
         self._lane_slots()
         derive = self.idx.derive
         tid = derive("b32", "mov.u32", "%tid.x")
@@ -270,12 +434,15 @@ class Lanes:
         first = derive("b32", "and.b32", tid, (~(G - 1)) & 0x7FFFFFFF)  # the group's first lane
         self.idx.assume(lane, Fact(0, G - 1))
         self.idx.assume(first, Fact(0, self.kernel.block - G, G))
-        own = self.idx.mul(Lin(tid), Lin(None, _SLOT))
-        group = self.idx.mul(Lin(first), Lin(None, _SLOT))
+        own = self.idx.mul(Lin(tid), Lin(None, self._slot()))
+        group = self.idx.mul(Lin(first), Lin(None, self._slot()))
+        used = plan.scan.base + _width(len(plan.scan.slots)) if plan.scan else len(plan.slots)
+        self.lane_need = max(self.lane_need, 4, _width(used))
         self.b.comment(f"{var}: {plan.trips} trips in blocks of {G}; each lane computes one trip's shared part")
 
         full, left = divmod(plan.trips, G)
-        saved = self._in_loop, self._unroll_room
+        saved = self._in_loop, self._unroll_room, self._held
+        self._held = plan.held
         try:
             if full > 1:
                 counter = self.b.reg("b32")
@@ -287,7 +454,7 @@ class Lanes:
                 self._in_loop = True
                 with self.scopes.nested(hoist=preheader):
                     self.idx.depth[counter] = self.scopes.current.depth
-                    self._shared_block(plan, body, var, Lin(counter), G, lane, own, group, width, plan.trips - 1)
+                    self._shared_block(plan, body, var, Lin(counter), G, lane, own, group, plan.trips - 1)
                 again = self.b.reg("pred")
                 self.b.emit("add.s32", counter, counter, G)
                 self.b.emit("setp.lt.s32", again, counter, full * G)
@@ -295,28 +462,37 @@ class Lanes:
                 self._in_loop = saved[0]
             elif full == 1:
                 with self.scopes.nested(hoist=self.b.mark()):
-                    self._shared_block(plan, body, var, Lin(None, 0), G, lane, own, group, width, plan.trips - 1)
+                    self._shared_block(plan, body, var, Lin(None, 0), G, lane, own, group, plan.trips - 1)
             if left:
                 with self.scopes.nested(hoist=self.b.mark()):
-                    self._shared_block(plan, body, var, Lin(None, full * G), left, lane, own, group, width, plan.trips - 1)
+                    self._shared_block(plan, body, var, Lin(None, full * G), left, lane, own, group, plan.trips - 1)
         finally:
-            self._in_loop, self._unroll_room = saved
+            self._in_loop, self._unroll_room, self._held = saved
         return True
 
+    def _slot(self) -> int:
+        """f32 values in a thread's slot: the size this lowering was told to use (lane_slot), or
+        else the most the block's static shared memory gives every thread. compile_file lowers
+        a kernel with that first, and again with the size its loops turned out to use."""
+        if self.lane_slot is not None:
+            return self.lane_slot
+        room = _MAX_BYTES // (4 * self.kernel.block)
+        return min(_MAX_SLOT, 1 << (room.bit_length() - 1)) if room else 0
+
     def _lane_slots(self) -> None:
-        """Declare the slots: _SLOT f32 values for every thread of the block. Every shared loop
+        """Declare the slots: _slot() f32 values for every thread of the block. Every shared loop
         of the kernel uses them, and a thread's slot is at one place for all of them: warps run
         at their own pace, so one warp may be storing a later loop's values while another still
         reads an earlier loop's, and no two threads may ever have the same bytes."""
         if _LANES in self.shared:
             return
         from .lower import SharedArray
-        self.shared[_LANES] = SharedArray("sh_lanes", 0, (self.kernel.block, _SLOT), 16, dt.F32)
+        self.shared[_LANES] = SharedArray("sh_lanes", 0, (self.kernel.block, self._slot()), 16, dt.F32)
         self.idx.assume("sh_lanes", Fact(div=16))
-        self._late_shared.append(f".shared .align 16 .b8 sh_lanes[{self.kernel.block * _SLOT * 4}];")
+        self._late_shared.append(f".shared .align 16 .b8 sh_lanes[{self.kernel.block * self._slot() * 4}];")
 
     def _shared_block(self, plan: Plan, body, var: str, start: Lin, keys: int, lane: str, own: Lin, group: Lin,
-                      width: int, last: int) -> None:
+                      last: int) -> None:
         """One block: trips start .. start + keys - 1 of the loop over `var`."""
         b = self.b
         b.emit("bar.warp.sync", "0xffffffff")  # the block before has been read
@@ -335,34 +511,322 @@ class Lanes:
         self._unroll_room = True
         with self.scopes.nested(hoist=b.mark()):
             self.scopes.define(var, trip)
-            self._stmts(plan.shared)
+            self._shared_part(plan.shared, var)
             values = [self._in_register(names[0], self._type(names[0])) for names in plan.slots]
         self._unroll_room = room
-        values += [values[-1]] * (width - len(values))
-        for at in range(0, width, 4):
-            chunk = values[at:at + 4]
-            _, addr = self._address(_LANES, Lin(own.reg, own.const + at))
-            b.emit(f"st.shared{dt.vec_suffix(len(chunk))}.f32", addr, vector(chunk))
+        self._to_slot(own, 0, values)
         b.emit("bar.warp.sync", "0xffffffff")  # every lane's values are in their slots
-        # The rest of each trip in turn, with that trip's values.
-        for j in range(keys):
-            b.comment(f"{var}: trip {j} of this block")
-            regs = []
-            for at in range(0, width, 4):
-                chunk = [b.reg("f32") for _ in range(min(4, width - at))]
-                _, addr = self._address(_LANES, Lin(group.reg, group.const + j * _SLOT + at))
-                b.emit(f"ld.shared{dt.vec_suffix(len(chunk))}.f32", vector(chunk), addr)
-                regs += chunk
+        if plan.scan is None:
+            # The rest of each trip in turn, with that trip's values. Not in batches: what is
+            # left of a trip here is long (softmax's exponentials for every row), the wait for
+            # a load is little beside it, and loads held in registers as well would leave the
+            # arithmetic too few.
+            for j in range(keys):
+                b.comment(f"{var}: trip {j} of this block")
+                got = self._from_slot(group, j, 0, len(plan.slots))
+                self._one_trip(var, start, j, body, plan.rest, lambda got=got: self._name(plan.slots, got), {})
+            return
+        self._scanned_block(plan, plan.scan, body, var, start, keys, lane, own, group, trip, values)
 
-            def passed(regs=regs) -> None:
-                for names, reg in zip(plan.slots, regs):
-                    for name in names:
-                        self.scopes.define(name, reg)
-            self._trips.append((var, j))
+    def _scanned_block(self, plan: Plan, scan: Scan, body, var: str, start: Lin, keys: int, lane: str, own: Lin,
+                       group: Lin, trip: Lin, values: list[str]) -> None:
+        """The rest of a block whose trips are split again (_scan_split)."""
+        b = self.b
+        # The replay: every lane folds the block's shared values in order, and lane j keeps the
+        # accumulators as they are before trip j.
+        held = {name: self.scopes.lookup(name) for name in scan.folds}
+        mine = {reg: b.reg("f32") for reg in dict.fromkeys(held.values())}
+        for reg, copy in mine.items():
+            b.emit("mov.f32", copy, reg)
+        wanted = sorted({k for k, names in enumerate(plan.slots) if any(s.value in names for s in scan.replay)})
+
+        def replay(j: int, regs: list) -> None:
+            b.comment(f"{var}: trip {j} of this block, replayed")
+
+            def before() -> None:
+                self._name(plan.slots, regs)
+                if j:
+                    at = b.reg("pred")
+                    b.emit("setp.eq.s32", at, lane, j)
+                    for reg, copy in mine.items():
+                        b.emit("mov.f32", copy, reg, guard=at)
+            self._copy(var, Lin(start.reg, start.const + j), body, annotate=j == 0, stmts=scan.replay, before=before)
+        self._batched(range(keys), len(wanted), lambda j: self._from_slot(group, j, 0, len(plan.slots), wanted), replay)
+
+        # This lane's own trip, on its copy of the accumulators.
+        b.comment(f"{var}: this lane's own trip")
+
+        def copies() -> None:
+            self._name(plan.slots, values)
+            for name, reg in held.items():
+                self.scopes.define(name, mine[reg])
+
+        def store() -> None:
+            self._to_slot(own, scan.base, [self._in_register(names[0], self._type(names[0])) for names in scan.slots])
+        self._copy(var, trip, body, annotate=True, stmts=scan.own, before=copies, after=store)
+        b.emit("bar.warp.sync", "0xffffffff")  # every lane's own trip is in its slot
+
+        # What is left of each trip in turn.
+        def load(j: int) -> tuple:
+            return (self._from_slot(group, j, scan.base, len(scan.slots)),
+                    self._from_slot(group, j, 0, len(plan.slots), scan.first) if scan.first else None,
+                    self._trip_loads(var, start, j, scan.final))
+
+        def run(j: int, got: tuple) -> None:
+            b.comment(f"{var}: trip {j} of this block")
+
+            def passed() -> None:
+                self._name(scan.slots, got[0])
+                if got[1] is not None:
+                    self._name(plan.slots, got[1])
+            self._one_trip(var, start, j, body, scan.final, passed, got[2])
+        self._batched(range(keys), len(scan.slots) + len(scan.first) + _loaded(scan.final),
+                      load, run)
+
+    def _one_trip(self, var: str, start: Lin, j: int, body, stmts, before, loaded: dict) -> None:
+        """Statements of trip start + j of the loop, for every lane; `loaded` holds the values
+        its loads were issued for ahead of it (_trip_loads)."""
+        saved = self._prefetched
+        self._prefetched = {**(saved or {}), **loaded}
+        self._trips.append((var, j))
+        try:
+            self._copy(var, Lin(start.reg, start.const + j), body, annotate=j == 0, stmts=stmts, before=before)
+        finally:
+            self._trips.pop()
+            self._prefetched = saved
+
+    def _trip_loads(self, var: str, start: Lin, j: int, stmts) -> dict:
+        """Issue the loads from inputs that trip start + j has directly among `stmts`: site ->
+        registers, as _prefetch_loads gives them. Nothing without batches (_batched)."""
+        sites: dict = {}
+        if not self._batches(stmts):
+            return sites
+        self._trips.append((var, j))
+        try:
+            with self.scopes.nested(hoist=self.b.mark()):
+                self.scopes.define(var, Lin(start.reg, start.const + j))
+                self._prefetch_walk([s for s in stmts if isinstance(s, Load)], var, sites, {}, None, every=True)
+        finally:
+            self._trips.pop()
+        return sites
+
+    # ---- loads in batches ---------------------------------------------------------------------
+
+    def _batches(self, stmts) -> bool:
+        """Are the loads from inputs among `stmts` issued in batches (options)? Only when all
+        of them read f32: a value of another type takes more than one register while it is
+        held, or instructions to convert, and what was measured is f32."""
+        return options.on("batch") and all(self._buffer_dtype(s.input) is dt.F32 for s in walk(stmts)
+                                           if isinstance(s, Load) and self._input(s))
+
+    def _gate(self) -> None:
+        """End the basic block here, with a branch that is never taken, and keep the loads
+        placed since the branch or label before ahead of it. ptxas orders the instructions of
+        a basic block itself, and keeps few loads under way: often it puts a load right before
+        the first use of its value. The warp then waits out the load's latency, about 30 ns on
+        an L40S, the time of some forty multiplies, and in a block of a few warps nothing else
+        runs meanwhile. A load issued while another is under way costs no such wait.
+
+        ptxas moves nothing up across a branch, but it does move a load down across one when
+        only one side uses the value. So the branch goes to a block of its own that uses every
+        value loaded (_cold_blocks): both sides need them, and the loads stay where they are,
+        issued together.
+
+        The branch is taken if the low half of the first buffer's address, a multiple of 16,
+        equals an odd number, a different one at every gate: tests that settle one another
+        ptxas folds into one."""
+        never = self.b.reg("pred")
+        (cold,) = self.b.labels("cold")
+        self._cold.append(cold)
+        low = self.idx.derive("b32", "cvt.u32.u64", next(iter(self.globals.values())))
+        self.b.emit("setp.eq.u32", never, low, 2 * len(self._cold) - 1)
+        self.b.emit("bra", cold, guard=never)
+
+    def _cold_blocks(self, lines: list) -> list:
+        """`lines`, the kernel's finished stream, followed by the block of every gate (_gate):
+        it adds up one value of each load between the gate and the branch or label before it,
+        stores the sum in the lanes' slots and returns. No thread ever runs it. A gate with no
+        load to keep is dropped."""
+        gates = set(self._cold)
+        out: list = []
+        blocks: list = []
+        loads: list[str] = []
+        for line in lines:
+            if not isinstance(line, Instr):
+                if not line.lstrip().startswith("//"):  # a label
+                    loads = []
+            elif line.opcode.startswith("ld.") and not line.opcode.startswith("ld.param"):
+                loads.append(_REGISTER.search(line.operands[0])[0])
+            elif line.opcode == "bra":
+                kept, loads = loads, []
+                if line.guard is not None and line.operands[0] in gates:
+                    if not kept:
+                        test = out.pop()
+                        assert isinstance(test, Instr) and test.operands[0] == line.guard
+                        continue
+                    blocks += self._cold_block(line.operands[0], kept)
+            out.append(line)
+        return out + blocks
+
+    def _cold_block(self, label: str, loaded: list[str]) -> list:
+        """The block at `label`, which uses the registers `loaded`."""
+        block: list = [f"{label}:"]
+        by_class: dict[str, list[str]] = {}
+        for reg in loaded:
+            by_class.setdefault(register_class(reg), []).append(reg)
+        for cls, regs in by_class.items():
+            total = regs[0]
+            if len(regs) > 1:
+                total = self.b.reg(cls)
+                fold = f"add.{cls}" if cls in ("f32", "f64") else f"xor.{cls}"
+                block.append(Instr(fold, [total, regs[0], regs[1]]))
+                block += [Instr(fold, [total, total, reg]) for reg in regs[2:]]
+            block.append(Instr(f"st.shared.{cls}", [address(self.shared[_LANES].symbol), total]))
+        block.append(Instr("ret", []))
+        return block
+
+    def _batched(self, units, values: int, load, run) -> None:
+        """For each unit in turn, run(unit, load(unit)), where a unit loads `values` values. The
+        loads are issued ahead, those of n units:
+
+            loads of units 0 .. n-1 | unit 0, loads of unit n | unit 1, loads of unit n+1 | ...
+
+        (| is a gate.) So a load has the time of n - 1 units to arrive, and the values that
+        wait in registers are no more than the loop has room for (Plan.held): ptxas keeps
+        there as well what it loads once for all trips (a query row), and spills when they
+        run out. Without batches (options), or when not even two units' loads fit, every unit
+        loads as it runs."""
+        units = list(units)
+        ahead = min(len(units), self._held // max(values, 1))
+        if not options.on("batch") or ahead < min(len(units), 2):
+            for unit in units:
+                run(unit, load(unit))
+            return
+        got = [load(unit) for unit in units[:ahead]]
+        self._gate()
+        for i, unit in enumerate(units):
+            run(unit, got[i])
+            if i + ahead < len(units):
+                got.append(load(units[i + ahead]))
+                self._gate()
+
+    def _shared_part(self, stmts, var: str) -> None:
+        """Emit the shared part of one trip. Its inner loops (a row's dot product each) walk
+        the same range, one after the other in the IR. Here they advance together, a batch of
+        steps at a time, behind the loads of the next batch (_batched): each folds its own
+        accumulator in its own order as before."""
+        split = self._fused(stmts) if self._batches(stmts) else None
+        if split is None:
+            self._stmts(stmts)
+            return
+        head, loops, tail = split
+        self._stmts(head)
+        for loop in loops:
+            self.b.comment(loop.pretty()[0].strip())
+            self._merged[id(loop.body)] = self._seed_accumulators(loop.body, self._equal_accumulators(loop.body))
+        steps = loops[0].axis.extent.as_static()
+        a_step = len({(s.input, repr(s.index), k) for loop in loops for s in loop.body if isinstance(s, Load)
+                      for k in range(len(s.names))})  # the rows' loops read some addresses alike
+
+        def load(chunk: range) -> dict:
+            sites: dict = {}
+            loaded: dict = {}
+            for loop in loops:
+                for k in chunk:
+                    self._trips.append((loop.axis.name, k))
+                    try:
+                        with self.scopes.nested(hoist=self.b.mark()):
+                            self.scopes.define(loop.axis.name, Lin(None, k))
+                            self._prefetch_walk(loop.body, var, sites, loaded, None, every=True)
+                    finally:
+                        self._trips.pop()
+            return sites
+
+        def run(chunk: range, sites: dict) -> None:
+            saved = self._prefetched
+            self._prefetched = {**(saved or {}), **sites}
             try:
-                self._copy(var, Lin(start.reg, start.const + j), body, annotate=j == 0, stmts=plan.rest, before=passed)
+                for loop in loops:
+                    for k in chunk:
+                        self._trips.append((loop.axis.name, k))
+                        try:
+                            self._copy(loop.axis.name, Lin(None, k), loop.body, annotate=k == 0)
+                        finally:
+                            self._trips.pop()
             finally:
-                self._trips.pop()
+                self._prefetched = saved
+        # A unit is a whole vector of every row: four steps of a row are one load.
+        self._batched([range(i, min(i + 4, steps)) for i in range(0, steps, 4)], 4 * a_step, load, run)
+        self._stmts(tail)
+
+    def _fused(self, stmts) -> tuple[list, list, list] | None:
+        """(what comes first, the loops to advance together, what comes after them), or None
+        when the statements have no such loops. The loops are seeded, of one constant trip
+        count, unrolled anyway, load only from inputs and read nothing of each other; a
+        statement between two of them is put off until after them, which needs it to read
+        nothing they define: all of these are pure, so only their order among themselves and
+        towards what they read matters."""
+        head, loops, tail = [], [], []
+        defined: set[str] = set()   # by the loops so far, and by what is put off
+        waiting: set[str] = set()   # read by what is put off
+        for stmt in stmts:
+            needs = reads(stmt)
+            if needs is None:
+                return None
+            fits = (isinstance(stmt, Loop) and stmt.seed and stmt.axis.extent.as_static() is not None
+                    and all(isinstance(s, (Load, Assign, Accum, Let)) for s in stmt.body)
+                    and all(self._input(s) for s in stmt.body if isinstance(s, Load))
+                    and (not loops or stmt.axis.extent.as_static() == loops[0].axis.extent.as_static())
+                    and self._unrolls(stmt.axis.extent.as_static(), len(stmt.body), False, stmt.unroll)
+                    and not needs & defined and not defines(stmt) & waiting)
+            if fits:
+                loops.append(stmt)
+                defined |= defines(stmt)
+            elif not loops:
+                head.append(stmt)
+            else:
+                tail.append(stmt)
+                defined |= defines(stmt)
+                waiting |= needs
+        if not loops or not _keeps_pairs(stmts, head, loops, tail):
+            return None
+        return head, loops, tail
+
+    def _name(self, slots: list[list[str]], regs: list) -> None:
+        """Define the names of each slot as the register that holds its value, where there is one."""
+        for names, reg in zip(slots, regs):
+            if reg is not None:
+                for name in names:
+                    self.scopes.define(name, reg)
+
+    def _to_slot(self, own: Lin, base: int, values: list[str]) -> None:
+        """Store values in this lane's slot from f32 `base` on, in whole vectors."""
+        values = values + [values[-1]] * (_width(len(values)) - len(values))
+        for at in range(0, len(values), 4):
+            chunk = values[at:at + 4]
+            _, addr = self._address(_LANES, Lin(own.reg, own.const + base + at))
+            self.b.emit(f"st.shared{dt.vec_suffix(len(chunk))}.f32", addr, vector(chunk))
+
+    def _from_slot(self, group: Lin, j: int, base: int, n: int, wanted=None) -> list:
+        """The n values lane j of the group stored from f32 `base` on, each in a register; with
+        `wanted`, only the vectors that hold one of those values, and None for the others."""
+        width = _width(n)
+        regs: list = []
+        for at in range(0, width, 4):
+            size = min(4, width - at)
+            if wanted is not None and not any(at <= k < at + size for k in wanted):
+                regs += [None] * size
+                continue
+            chunk = [self.b.reg("f32") for _ in range(size)]
+            _, addr = self._address(_LANES, Lin(group.reg, group.const + j * self._slot() + base + at))
+            self.b.emit(f"ld.shared{dt.vec_suffix(size)}.f32", vector(chunk), addr)
+            regs += chunk
+        return regs
+
+
+def _loaded(stmts) -> int:
+    """Values the Load statements directly among `stmts` bring in."""
+    return sum(len(s.names) for s in stmts if isinstance(s, Load))
 
 
 def _weight(stmt) -> int:
@@ -372,9 +836,10 @@ def _weight(stmt) -> int:
     return 1
 
 
-def _tokens(stmts) -> dict[str, tuple]:
-    """A token for each name the statements define: names with equal tokens hold equal values."""
-    tokens: dict[str, tuple] = {}
+def _tokens(stmts, start: dict[str, tuple] | None = None) -> dict[str, tuple]:
+    """A token for each name the statements define: names with equal tokens hold equal values,
+    given that the names of `start` with equal tokens do when the statements begin."""
+    tokens: dict[str, tuple] = dict(start or {})
 
     def of(name: str) -> tuple:
         return tokens.get(name, ("outside", name))
@@ -388,6 +853,8 @@ def _tokens(stmts) -> dict[str, tuple]:
             where = ("load", stmt.input, repr(stmt.index), *map(of, sorted(names_used(stmt.index))))
             for k, name in enumerate(stmt.names):
                 tokens[name] = (*where, k)
+        elif isinstance(stmt, Accum) and stmt.name in tokens:
+            tokens[stmt.name] = ("fold", stmt.op.name, dt.dtype(stmt.dtype).name, of(stmt.base or stmt.name), of(stmt.value))
         else:
             for name in defines(stmt):
                 tokens[name] = ("own", name)

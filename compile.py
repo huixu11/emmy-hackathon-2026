@@ -3,7 +3,7 @@
 
     python compile.py path/to/kernel.ir.json > out.ptx
     python compile.py --exact-f64 path/to/kernel.ir.json > out.ptx
-    python compile.py --disable share+fma --enable hint path/to/kernel.ir.json > out.ptx
+    python compile.py --disable share+batch path/to/kernel.ir.json > out.ptx
 
 PTX goes to stdout; diagnostics go to stderr with a nonzero exit code. f64 values are computed
 in f32, as emmy's own CUDA does, unless --exact-f64 (or PTXC_EXACT_F64=1) is given. --disable
