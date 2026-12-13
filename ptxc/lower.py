@@ -17,6 +17,7 @@ from emmy.compiler.ir.kernel.ir import Smem
 from emmy.compiler.ir.stmt.leaves import Accum, Assign
 
 from . import dtypes as dt
+from . import options
 from .cse import eliminate_common_subexpressions
 from .errors import CompileError
 from .facts import Fact
@@ -32,6 +33,9 @@ from .vectorize import vectorize_loads
 
 _STATIC_SMEM_LIMIT = 48 * 1024  # larger shared memory must be the launch's dynamic allocation
 _SMEM_POOL = "sh_pool"
+# The most blocks a launch may have to count as one wave, no two blocks on one multiprocessor:
+# fewer than the RTX 5090 (170) and the L40S (142) have, the GPUs these kernels were timed on.
+_ONE_WAVE = 128
 _GLOBAL_ALIGN = 16  # buffer base alignment; the IR's own v4 accesses rely on at least this
 
 
@@ -104,6 +108,7 @@ class KernelLowering(Loops, TensorCores):
             shared_decls,
             self.b,
             max_threads=self.kernel.block,
+            one_wave=(self.kernel.grid is not None and self.kernel.grid <= _ONE_WAVE and options.on("hint")),
         )
 
     def _plan_shared(self) -> list[str]:
