@@ -516,7 +516,7 @@ def _shuffle(m, ins: Instr, parts):
     mode, a = parts[2], ins.args
     dt = _dtype(parts[3])
     dsts = [d.strip() for d in a[0].split("|")]
-    src, bval, cval = m._get(a[1], dt), m._get(a[2], np.uint32), m._get(a[3], np.uint32)
+    bval, cval = m._get(a[2], np.uint32), m._get(a[3], np.uint32)
 
     def shuffle(sel, mask):
         threads = m._threads(sel)

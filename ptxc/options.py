@@ -14,6 +14,8 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 REWRITES = {
+    "share": "work the lanes of a warp repeat, done by one lane and passed to the others (lanes.py)",
+    "place": "a rasterized Tile's cells numbered row by row when that gives lanes work to share",
     "hint": ".minnctapersm 1 for a launch that fits the GPU in one wave",
 }
 # Rewrites that stay off unless asked for (compile.py --enable): measured, and not a gain.

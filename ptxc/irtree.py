@@ -8,8 +8,8 @@ from collections.abc import Iterator
 
 from emmy.compiler.ir.expr import Var
 from emmy.compiler.ir.kernel.ir import TreeHalve
-from emmy.compiler.ir.stmt.blocks import Cond
-from emmy.compiler.ir.stmt.leaves import Accum, Assign, Let, Load, Select, SelectBranch
+from emmy.compiler.ir.stmt.blocks import Cond, Loop, StridedLoop
+from emmy.compiler.ir.stmt.leaves import Accum, Assign, Let, Load, Select, SelectBranch, Write
 
 
 def walk(node) -> Iterator:
@@ -74,3 +74,51 @@ def straight_line(body) -> Iterator:
         if isinstance(stmt, Cond):
             yield from straight_line(stmt.body)
             yield from straight_line(stmt.else_body)
+
+
+def defines(stmt) -> set[str]:
+    """The names a statement defines, in the bodies it holds too; a loop also defines its
+    variable."""
+    found = {name for inner in statements((stmt,)) for name in names_defined(inner)}
+    return found | {inner.axis.name for inner in statements((stmt,)) if isinstance(inner, (Loop, StridedLoop))}
+
+
+def reads(stmt) -> set[str] | None:
+    """The value names a statement reads from outside itself (an accumulator reads itself), or
+    None for a statement that is not a plain value, load, write, loop or branch."""
+    if isinstance(stmt, Assign):
+        return set(stmt.args)
+    if isinstance(stmt, Accum):
+        return {stmt.name, stmt.value} | ({stmt.base} if stmt.base else set())
+    if isinstance(stmt, Let):
+        return names_used(stmt.value)
+    if isinstance(stmt, Load):
+        return names_used(stmt.index)
+    if isinstance(stmt, Write):
+        return names_used(stmt.index) | set(stmt.values)
+    if isinstance(stmt, Select):
+        return names_used(stmt) | {branch.value for branch in stmt.branches}
+    if isinstance(stmt, (Loop, StridedLoop, Cond)):
+        found = names_used(stmt.cond) if isinstance(stmt, Cond) else set()
+        if isinstance(stmt, StridedLoop):
+            found |= names_used(stmt.start) | names_used(stmt.step) | (names_used(stmt.end) if stmt.end is not None else set())
+        seeded = {inner.name for inner in straight_line(stmt.body) if isinstance(inner, Accum)} if getattr(stmt, "seed", False) else set()
+        for inner in list(stmt.body) + list(getattr(stmt, "else_body", None) or ()):
+            inside = reads(inner)
+            if inside is None:
+                return None
+            found |= inside
+        return found - (defines(stmt) - _carried(stmt)) - seeded
+    return None
+
+
+def _carried(stmt) -> set[str]:
+    """Accumulators a loop or branch folds without seeding them: they come from outside."""
+    found: set[str] = set()
+    for inner in statements((stmt,)):
+        if isinstance(inner, (Loop, StridedLoop, Cond)):
+            seeded = getattr(inner, "seed", False)
+            for leaf in straight_line(inner.body):
+                if isinstance(leaf, Accum) and not seeded:
+                    found.add(leaf.name)
+    return found

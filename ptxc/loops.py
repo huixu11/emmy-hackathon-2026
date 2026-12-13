@@ -123,19 +123,24 @@ class Loops:
             return max(0, -(-(end.const - s) // step.const))
         return trips(first.hi), trips(first.lo)
 
-    def _copy(self, var: str, value: Lin, body, annotate: bool, hoist: Mark | None = None) -> None:
+    def _copy(self, var: str, value: Lin, body, annotate: bool, hoist: Mark | None = None,
+              stmts=None, before=None) -> None:
         """One copy of a loop body with `var` bound to `value`. Index arithmetic that does not
         depend on the copy moves to `hoist` (by default, the start of this copy) and is shared
         with the copies that follow. An accumulator that merged copies follow gets its trip's
-        value in a fresh register (_accumulator), moved back at the end of the trip."""
+        value in a fresh register (_accumulator), moved back at the end of the trip. `stmts`
+        are the statements of the body to emit when not all of them (lanes.py), after
+        `before()` has defined the names they read from the others."""
         merged = self._merged.get(id(body), {})
         saved = self._copies, self._followed
         with self.scopes.nested(hoist=hoist or self.b.mark()):
             self.scopes.define(var, value)
+            if before is not None:
+                before()
             carried = {name: self.scopes.lookup(name) for name in dict.fromkeys(merged.values())}
             self._copies, self._followed = {**saved[0], **merged}, saved[1] | set(carried)
             try:
-                self._stmts(body, annotate=annotate)
+                self._stmts(body if stmts is None else stmts, annotate=annotate)
             finally:
                 self._copies, self._followed = saved
             for name, reg in carried.items():

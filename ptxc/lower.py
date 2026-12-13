@@ -25,6 +25,7 @@ from .fmath import ONE
 from .index import ZERO, IndexCompiler, Lin
 from .irtree import names_used, string_leaves, walk
 from .kernel import Kernel
+from .lanes import Lanes
 from .loops import Loops
 from .ptx import PtxBuilder, address, is_register, register_class, render_module, vector
 from .scope import Scopes
@@ -54,7 +55,7 @@ class SharedArray:
         return math.prod(self.extents) * self.dtype.nbytes
 
 
-class KernelLowering(Loops, TensorCores):
+class KernelLowering(Loops, Lanes, TensorCores):
     def __init__(self, kernel: Kernel, unroll_scale: float = 1.0) -> None:
         self.kernel = kernel
         # The unrolling budgets below are multiplied by this; compile_file lowers it when the
@@ -82,6 +83,12 @@ class KernelLowering(Loops, TensorCores):
         self._copies: dict[str, str] = {}
         self._followed: set[str] = set()
         self._types: dict[str, dt.DType] = {}  # value name -> its dtype (f32 when not listed)
+        # Lane sharing (lanes.py): the statements directly in the Tile, where every lane of a
+        # group is at the same place; name -> the lane group that holds one value of it; and
+        # the shared array it declares, after _plan_shared's.
+        self._tile_top: set[int] = set()
+        self._lane_group: dict[str, int] = {}
+        self._late_shared: list[str] = []
         self._frags: dict[str, list[list[str]]] = {}  # fragment array -> registers of each fragment
         # How often each name appears anywhere in the kernel, definitions included.
         self._name_counts = Counter(leaf for node in walk(kernel.body)
@@ -105,7 +112,7 @@ class KernelLowering(Loops, TensorCores):
         return render_module(
             self.kernel.entry,
             [_param_symbol(name) for name in self.kernel.params],
-            shared_decls,
+            shared_decls + self._late_shared,
             self.b,
             max_threads=self.kernel.block,
             one_wave=(self.kernel.grid is not None and self.kernel.grid <= _ONE_WAVE and options.on("hint")),
@@ -215,8 +222,17 @@ class KernelLowering(Loops, TensorCores):
             self.b.emit("bra", self._exit(), guard=derive("pred", "setp.ge.s32", gid, cells))
         self.idx.assume(gid, Fact(0, cells - 1))  # past the guard, or no thread beyond the cells
 
+        raster = _raster_pair(tile, extents)
+        self._tile_top = {id(stmt) for stmt in tile.body}
+        self._lane_group = self._tile_lane_groups(tile, extents, raster)
+        if raster is not None and self._row_major_shares(tile, extents):
+            # Which thread runs which cell is free while the cells do not meet. Rasterized, a
+            # row's cells sit on lanes a group apart; row by row they are neighbours, and the
+            # lanes of a row can share its work (lanes.py).
+            raster = None
+            self._lane_group = self._tile_lane_groups(tile, extents, None)
         with self.scopes.nested():
-            for axis, extent, coord in zip(tile.axes, extents, self._decode_cell(tile, extents, gid)):
+            for axis, extent, coord in zip(tile.axes, extents, self._decode_cell(extents, gid, raster)):
                 if coord.reg is not None and coord.const == 0:
                     self.idx.assume(coord.reg, Fact(0, extent - 1))
                 self.scopes.define(axis.name, coord)
@@ -227,15 +243,15 @@ class KernelLowering(Loops, TensorCores):
                 self.scopes.define("warp", Lin(derive("b32", "shr.u32", tid, 5)))
             self._stmts(tile.body)
 
-    def _decode_cell(self, tile, extents: list[int], gid: str) -> list[Lin]:
+    def _decode_cell(self, extents: list[int], gid: str, raster: tuple[int, int, int] | None) -> list[Lin]:
         """Every axis coordinate of this thread's cell. The cells are numbered row-major (the
-        last axis fastest), except for a rasterized (m, n) block pair: there consecutive CTAs walk
-        `raster_group` tiles of the grouped axis first, so they reuse operand slabs from L2."""
+        last axis fastest), except for a rasterized (m, n) block pair (_raster_pair): there
+        consecutive CTAs walk `raster_group` tiles of the grouped axis first, so they reuse
+        operand slabs from L2."""
         idx = self.idx
         strides = [math.prod(extents[i + 1:]) for i in range(len(extents))]
         coords: dict[int, Lin] = {}
 
-        raster = _raster_pair(tile, extents)
         if raster is not None:
             grouped, other, group = raster
             lo, hi = sorted((grouped, other))
@@ -283,6 +299,8 @@ class KernelLowering(Loops, TensorCores):
                    loop.body, loop.seed, loop.unroll)
 
     def visit_Loop(self, loop) -> None:
+        if self._share_loop(loop):  # its repeated work is shared across lanes (lanes.py)
+            return
         self._loop(loop.axis.name, ZERO, Lin(None, loop.axis.extent.as_static()), Lin(None, 1),
                    loop.body, loop.seed, loop.unroll)
 
