@@ -2,7 +2,7 @@
 
     python -m unittest discover -s tests -v
 
-Every problem under problems/, tests/problems and tests/problems_packed must compile to PTX
+Every problem under problems/, problems/hidden, tests/problems and tests/problems_packed must compile to PTX
 whose entry and parameters match meta.json, and the same PTX on every run. With ptxas on PATH
 (or named by $PTXAS) each module must also assemble for sm_89, the f64 ones in both f64 modes.
 The checks on the GPU are tools/run_problems.py and tools/run_packed.py.
@@ -36,7 +36,7 @@ from ptxc.lanes import Lanes, cell_strides  # noqa: E402
 from ptxc.ptx import Instr, PtxBuilder  # noqa: E402
 from ptxsim import SimError, run, run_problem  # noqa: E402
 
-PROBLEM_DIRS = [REPO / "problems", REPO / "tests/problems", REPO / "tests/problems_packed"]
+PROBLEM_DIRS = [REPO / "problems", REPO / "problems/hidden", REPO / "tests/problems", REPO / "tests/problems_packed"]
 KERNELS = sorted(ir for d in PROBLEM_DIRS if d.exists() for ir in d.glob("*/*.ir.json"))
 PTXAS = os.environ.get("PTXAS") or shutil.which("ptxas")
 # A rewrite that fails on a kernel here is a bug to see, not one for compile_file to step around.
@@ -309,8 +309,9 @@ class LaneSharing(unittest.TestCase):
 
     def test_every_gate_keeps_its_loads(self):
         """A gate's branch goes to a block that reads one register of every load issued since
-        the branch or label before the gate, so ptxas cannot move those loads past it."""
-        lines = compile_file(_only_kernel(self.A01)).splitlines()
+        the branch or label before the gate, so ptxas cannot move those loads past it. (Gates
+        are for a kernel without the hint: with it ptxas issues loads early itself.)"""
+        lines = compile_file(_only_kernel(self.A01), disable=("hint",)).splitlines()
         blocks: dict[str, str] = {}   # label -> the text of its block
         label = None
         for line in lines:
@@ -336,30 +337,93 @@ class LaneSharing(unittest.TestCase):
                 loads = []
         self.assertGreater(gates, 0)
 
-    def test_gates_only_with_batches_of_f32(self):
-        self.assertNotIn("_cold", compile_file(_only_kernel(self.A01), disable=("batch",)))
+    def test_gates_only_without_the_hint_and_with_batches_of_f32(self):
+        a01 = _only_kernel(self.A01)
+        self.assertNotIn("_cold", compile_file(a01))  # 4 blocks: the hint, and ptxas places the loads
+        self.assertIn("_cold", compile_file(a01, disable=("hint",)))
+        self.assertNotIn("_cold", compile_file(a01, disable=("hint", "batch")))
         self.assertNotIn("_cold", compile_file(_only_kernel("tests/problems/c_f64_a01_attention")))
 
     def test_the_replay_takes_the_exponentials_out_of_every_trip(self):
-        """Online softmax: with the replay each lane takes the two exponentials of its own
-        trip only, per row; without it, of every trip of the block."""
+        """Online softmax kept trip by trip: with the replay each lane takes the two
+        exponentials of its own trip only, per row; without it, of every trip of the block."""
         ir = _only_kernel("tests/problems/x_a_16")
-        with_replay, without = compile_file(ir), compile_file(ir, disable=("scan",))
+        with_replay, without = compile_file(ir, disable=("block",)), compile_file(ir, disable=("block", "scan"))
         self.assertIn("replayed", with_replay)
         self.assertLess(with_replay.count("ex2.approx"), without.count("ex2.approx"))
 
     def test_same_bits_as_unshared(self):
-        """Sharing regroups no sum: in the simulator the outputs are the same bytes, with the
-        replay, without it, and with loads as ptxas places them."""
-        for problem in ("tests/problems/x_a_16", "tests/problems/y_a_64x64x32x64"):
+        """With no sum regrouped (block and split off) sharing changes which lane computes a
+        value and never the value: in the simulator the outputs are the same bytes, whatever
+        else is on. x_a_16 has threads without a cell, v_a_32x64 its rows in two parts,
+        w_a_sdpa its keys stored by rows."""
+        exact = ("block", "split")
+        for problem, others in (("tests/problems/x_a_16", ("scan", "batch", "place", "hint", "unroll", "pad")),
+                                ("tests/problems/y_a_64x64x32x64", ("scan", "hint")),
+                                ("tests/problems/v_a_32x64", ()), ("tests/problems/w_a_sdpa", ())):
             pdir = REPO / problem
             want = _simulated(pdir, ("share",))
-            for off in ((), ("scan",), ("batch",), ("place",)):
+            for off in [exact] + [exact + (other,) for other in others]:
                 with self.subTest(problem=problem, off=off):
                     got = _simulated(pdir, off)
                     self.assertEqual(want.keys(), got.keys())
                     for name in want:
                         self.assertEqual(want[name].tobytes(), got[name].tobytes())
+
+    def test_softmax_by_block(self):
+        """Online softmax updated once for a block of keys: the block's max by butterfly, one
+        exponential pair a lane, and the normaliser as parts added up after the loop. The sums
+        are regrouped, so the result is checked against the problem's tolerance."""
+        pdir = REPO / "problems/hidden/h_a1_attention_96"
+        by_block, by_trip = compile_file(_only_kernel(str(pdir.relative_to(REPO)))), \
+            compile_file(_only_kernel(str(pdir.relative_to(REPO))), disable=("block",))
+        self.assertIn("the max of this block's scores", by_block)
+        self.assertIn("parts of acc3", by_block)
+        self.assertIn("shfl.sync.bfly", by_block)
+        self.assertNotIn("shfl.sync.bfly", by_trip)
+        self.assertNotIn("replayed", by_block)
+        self.assertTrue(run_problem(pdir, compile_file).ok)
+
+    def test_lanes_share_a_key_stored_by_rows(self):
+        """k[key, d]: two lanes read 64 bytes each of a key's row of 32 and add their parts of
+        the dot product; kt[d, key] puts the lanes' elements side by side as it is."""
+        pdir = REPO / "tests/problems/w_a_sdpa"
+        ir = _only_kernel(str(pdir.relative_to(REPO)))
+        self.assertIn("2 lanes compute one trip's shared part together", compile_file(ir))
+        self.assertNotIn("lanes compute one trip's shared part together", compile_file(ir, disable=("split",)))
+        self.assertNotIn("lanes compute one trip's shared part together", compile_file(_only_kernel(self.A01)))
+        self.assertTrue(run_problem(pdir, compile_file).ok)
+
+    def test_a_row_of_22_cells_takes_32_lanes(self):
+        """16 rows of 22 cells in 512 threads: each row on a warp, and the 10 lanes left over
+        share the work and store nothing."""
+        pdir = REPO / "tests/problems/y_a_16x64x512x64"
+        ir = _only_kernel(str(pdir.relative_to(REPO)))
+        padded = compile_file(ir)
+        self.assertIn("trips in blocks of 32", padded)
+        self.assertRegex(padded, r"@%p\d+ st\.global")
+        self.assertNotIn("sh_lanes", compile_file(ir, disable=("pad",)))
+        self.assertTrue(run_problem(pdir, compile_file).ok)
+
+    def test_a_row_in_two_parts(self):
+        """32 rows of 22 cells in 768 threads have no room for 32 lanes a row: 16 cells go on
+        a group of 16 lanes and 6 on a group of 8, the body lowered for each. Rows of 11
+        cells would need a group of 4, too small to pay."""
+        pdir = REPO / "tests/problems/v_a_32x64"
+        ir = _only_kernel(str(pdir.relative_to(REPO)))
+        parts = compile_file(ir)
+        self.assertEqual(re.findall(r"trips in blocks of (\d+)", parts), ["16", "8"])
+        self.assertNotIn("sh_lanes", compile_file(ir, disable=("pad",)))
+        self.assertNotIn("sh_lanes", compile_file(_only_kernel("tests/problems/x_a_cross")))
+        self.assertTrue(run_problem(pdir, compile_file).ok)
+
+    def test_blocks_unrolled_when_the_registers_allow(self):
+        """With the hint a shared loop's blocks follow one another, unless what the loop holds
+        throughout (a01: 4 query rows of 64) leaves a block no registers."""
+        hidden = _only_kernel("problems/hidden/h_a1_attention_96")  # 4 rows of 48, 3 blocks
+        self.assertNotRegex(compile_file(hidden), r"\$L\d+_block:")
+        self.assertRegex(compile_file(hidden, disable=("unroll",)), r"\$L\d+_block:")
+        self.assertRegex(compile_file(_only_kernel(self.A01)), r"\$L\d+_block:")
 
 
 def _simulated(pdir: Path, off: tuple[str, ...]) -> dict[str, np.ndarray]:
@@ -413,14 +477,17 @@ class Options(unittest.TestCase):
             self.assertFalse(options.on("hint"))
         self.assertEqual(before, {name: options.on(name) for name in options.REWRITES})
 
-    def test_few_blocks_may_use_every_register(self):
-        """.minnctapersm 1 for a launch of a few blocks, unless its lanes share work."""
-        skinny, a01 = _only_kernel("tests/problems/w_m_skinny"), _only_kernel(LaneSharing.A01)  # 1 block, 4 blocks
+    def test_one_wave_of_blocks_may_use_every_register(self):
+        """.minnctapersm 1 for a launch of a few blocks; of up to 128 where lanes share work,
+        if the data is f32."""
+        skinny = _only_kernel("tests/problems/w_m_skinny")  # 1 block
         self.assertIn(".minnctapersm 1", compile_file(skinny))
         self.assertNotIn(".minnctapersm", compile_file(skinny, disable=("hint",)))
-        self.assertNotIn(".minnctapersm", compile_file(a01))
-        self.assertIn(".minnctapersm 1", compile_file(a01, disable=("share",)))
         self.assertNotIn(".minnctapersm", compile_file(_only_kernel("problems/m01_matmul_512")))  # 128 blocks
+        a02 = _only_kernel("problems/a02_attention_128")  # 128 blocks, lanes share
+        self.assertIn(".minnctapersm 1", compile_file(a02))
+        self.assertNotIn(".minnctapersm", compile_file(a02, disable=("share",)))
+        self.assertNotIn(".minnctapersm", compile_file(_only_kernel("tests/problems/c_f64_a02_attention_128")))
 
     def test_a_rewrite_that_fails_is_left_out(self):
         """What the optional rewrites cannot do, the plain lowering does, and says so."""

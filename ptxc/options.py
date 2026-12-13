@@ -17,9 +17,13 @@ from contextlib import contextmanager
 REWRITES = {
     "share": "work the lanes of a warp repeat, done by one lane and passed to the others (lanes.py)",
     "scan": "what a trip derives from a running max the lanes share, worked out by one lane (lanes.py)",
-    "batch": "the loads of shared loops issued in batches, ahead of the arithmetic that uses them (lanes.py)",
+    "block": "online softmax updated once for a block of keys, not once a key: the same sums, rounded elsewhere (lanes._merge_plan)",
+    "batch": "the loads of shared loops issued in batches, ahead of the arithmetic that uses them, in a kernel without the hint (lanes.py)",
     "place": "a Tile's cells numbered so that the lanes with work to share are neighbours (lanes._placement)",
-    "hint": ".minnctapersm 1 for a launch of a few blocks, when no lanes share work",
+    "split": "a trip's shared part taken by several lanes, each with a part of its sums, where its operand is stored by rows (lanes._split)",
+    "pad": "a row of cells given a whole aligned group of lanes, the lanes left over without a cell (lanes._placement)",
+    "hint": ".minnctapersm 1 for a launch of a few blocks, or of one wave of blocks when lanes share work (lower.one_wave)",
+    "unroll": "the blocks of a shared loop one after the other, where what they hold fits the registers (lanes._blocks_unrolled)",
     "guard": "a Select among loads made for it alone reads only the element it selects (lower._select_load)",
 }
 # Rewrites that stay off unless asked for (compile.py --enable): measured, and not a gain.
