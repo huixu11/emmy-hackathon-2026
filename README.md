@@ -32,37 +32,45 @@
 > **After the hackathon (December 2026).** The organizers'
 > [write-up](https://kernelspace.substack.com/p/can-you-beat-nvcc-with-a-rust-ptx) names the two
 > winning compilers and what made them fast: work shared across the lanes of a warp, and
-> attention re-tiled. ptxc now does both (`ptxc/lanes.py`): in a block of keys each lane
-> computes the scores of one key and passes them on through shared memory, and the Tile's
-> cells are numbered so that a row fills a warp. Unlike the winner's version it keeps every
-> output bit as it was, which the new simulator checks.
+> attention re-tiled. Both compilers are public, and so now is the organizers' hidden set
+> (`problems/hidden`, 11 problems). ptxc has taken what made them fast (`ptxc/lanes.py`) and
+> has been raced against both, on one GPU in one run:
 >
-> | on an NVIDIA L40S, time / reference | the submission | now |
-> |---|---|---|
-> | the 32 f32 attention problems | 0.55x | **0.20x** |
-> | the 147 f32 problems with a reference | 0.86x | **0.68x** |
-> | all 336 with a reference | 0.86x | **0.66x** |
-> | `a01_attention` | 41.5 us | **6.0 us** |
-> | `w_a_512x64` | 199.5 us | **22.7 us** |
-> | `w_m_skinny` | 36.7 us | **14.5 us** |
+> | on an NVIDIA L40S | ptxc as submitted | ptxc now | winner 1 | winner 2 |
+> |---|---|---|---|---|
+> | problems passed, of 358 | 358 | **358** | 357 | 249 |
+> | time / reference, the 11 hidden problems | 0.98x | **0.79x** | 0.81x | 0.85x |
+> | time / reference, the 32 f32 attention problems | 0.55x | **0.14x** | 0.14x | 0.27x |
+> | time / reference, the 149 f32 problems | 0.86x | **0.63x** | 0.64x | 0.75x |
+> | `h_a1_attention_96` (hidden set) | 56.6 us | **5.6 us** | 6.6 us | 11.5 us |
+> | `a01_attention` | 41.7 us | **4.2 us** | 6.2 us | 3.9 us |
+> | `w_a_512x64` | 199.6 us | **12.3 us** | 25.9 us | 34.3 us |
 >
-> All 347 problems pass. Also new:
+> Against winner 2 ptxc is ahead overall (0.84x its time over the f32 problems it passes).
+> Against winner 1 it is level with a small lead (0.98x its time over the f32 problems), and
+> not ahead on every kernel: of the 36 f32 problems over
+> 4.5 us it is faster on 11 and slower on 16. Before these changes winner 1 was 1.4x faster
+> on attention. The 358 problems are 347 of this repository's own and the 11 hidden ones;
+> the organizers' own figures are over 257 tests they have not published, on an RTX 5090.
+> See DESIGN.md, [Head to head with the winners](DESIGN.md#head-to-head-with-the-winners).
 >
+> What changed in the compiler:
+>
+> * In a block of keys each lane computes the scores of one key and the lanes pass them on;
+>   the softmax is updated once a block; a Tile's cells are numbered so that a row fills a
+>   warp, with lanes left idle where a row has 22 cells; keys stored by rows are read by
+>   several lanes each. `--disable block+split` keeps every output bit of the IR's order.
+> * `.minnctapersm 1` for launches of a few blocks, and of up to 128 where lanes share work.
 > * `ptxsim/`, a PTX simulator that runs every kernel without a GPU and reports races, reads
 >   outside a buffer and registers read before written. It found two reads outside a buffer
->   that the GPU never showed (f16 fragments past an operand's last row; the candidate a
->   `roll` loads and does not select), both fixed. All 382 kernels pass in it.
+>   that the GPU never showed, both fixed. All 393 kernels pass in it.
 > * `tools/gpu_runner.py`, which runs and times the problems on a GPU rented from Modal, now
 >   the hackathon's runner is gone, and races several compilers on one GPU.
-> * `.minnctapersm 1` for launches of at most 16 blocks that share no lanes, which lets ptxas
->   use more registers and keep more loads under way.
 > * `compile.py --disable name` to switch each rewrite off, and a fallback: a rewrite that
 >   fails on a kernel is left out instead of failing the kernel.
 >
-> How ptxc now compares with the winners has not been measured: see DESIGN.md,
-> [After the hackathon](DESIGN.md#after-the-hackathon-an-l40s). Everything below this
-> paragraph, and the tables of TIMINGS.md but the last section, is the hackathon's state on
-> the organizers' RTX 5090.
+> Everything below this paragraph, and the tables of TIMINGS.md but the last two sections, is
+> the hackathon's state on the organizers' RTX 5090.
 >
 > **Run it**
 >
@@ -71,7 +79,7 @@
 > pip install emmy-ml==0.3.11 numpy requests
 > python compile.py problems/r04_row_sum/k_sum_1_reduce.ir.json > r04.ptx   # IR in, PTX out
 >
-> python -m unittest discover -s tests      # offline: all 382 kernels compile, deterministically
+> python -m unittest discover -s tests      # offline: all 393 kernels compile, deterministically
 > python tools/run_problems.py               # the 15 open problems on the GPU runner: 15/15
 > python tools/run_problems.py --dir tests/problems   # 332 more, all categories and dtypes: 332/332
 > python tools/run_packed.py                 # 23 bf16 / bool problems (packed, see below): 23/23
@@ -83,6 +91,7 @@
 > ```bash
 > python tools/simulate.py                   # no GPU: the 15 open problems in the simulator
 > python tools/simulate.py --dir tests/problems --jobs 4
+> python tools/simulate.py --dir problems/hidden         # the organizers' hidden set
 > pip install modal nvidia-cuda-nvcc-cu12 && modal token new    # a GPU from Modal (an L40S)
 > modal run tools/gpu_runner.py --iters 100                      # the 15 open problems, timed
 > modal run tools/gpu_runner.py --dir tests/problems --compiler compile.py,tools/reference.py --rounds 2 --iters 100
@@ -222,6 +231,9 @@ runs unchanged; [problems/PROVENANCE.md](problems/PROVENANCE.md)
 says how they were generated and checked. The hidden evaluation set contains more problems of the *same kinds* —
 different shapes and ops, no surprise concepts.
 
+**The hidden set is now public.** Since the event has ended, its 11 problems are in `problems/hidden/`, in the
+same format as the open ones; `submit.py` finds them by name (for example `python submit.py h_p1_sub out.ptx`).
+
 ## Submitting
 
 Submit at [riftstack.ai/hackathon/submit](https://riftstack.ai/hackathon/submit) before
@@ -257,7 +269,7 @@ The video decides prize eligibility, as described above.
 ## Repo map
 
 ```
-problems/     the open set (15 problems)
+problems/     the open set (15 problems); the hidden set (11) is in problems/hidden/
 examples/     hand-written PTX with comments mapping each block back to the IR
 submit.py     one-command test: compile + run + check against expected outputs
 docs/API.md   the runner API, if you want to call it directly

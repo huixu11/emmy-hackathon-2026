@@ -10,6 +10,7 @@ python tools/run_problems.py --dir tests/problems   # 332 extra hidden-set-style
 python tools/run_packed.py                       # 23 with bf16 or bool buffers
 python -m unittest discover -s tests             # offline: every kernel compiles
 python tools/simulate.py                         # offline: run the PTX in ptxsim, with its checks
+python tools/simulate.py --dir problems/hidden   # the organizers' hidden set, published after the event
 modal run tools/gpu_runner.py --iters 100        # a rented GPU, now the hackathon's runner is gone
 ```
 
@@ -22,9 +23,12 @@ better: a geometric mean of 0.84x its time over the 147 f32 problems that have a
 time (see [Performance](#performance)).
 
 Since the hackathon the compiler has gained [lane sharing](#lanes-that-share-work-lanespy): the
-lanes of a warp compute each attention score once between them. On an NVIDIA L40S the 32 f32
-attention problems take 0.20x the reference's time, against 0.55x for the submission, with
-the same output bits ([After the hackathon](#after-the-hackathon-an-l40s)).
+lanes of a warp compute each attention score once between them, and update the softmax once
+for a block of keys. On an NVIDIA L40S the 32 f32 attention problems take 0.14x the
+reference's time, against 0.55x for the submission. Raced against the two winning compilers
+on 358 problems, the organizers' hidden set among them, ptxc passes all 358, is level with
+the first winner on the f32 problems (0.98x its time) and ahead of the second (0.84x)
+([Head to head with the winners](#head-to-head-with-the-winners)).
 
 The translation is ours end to end. Emmy is used only to deserialize the IR (`Graph.from_dict`);
 nothing goes through Emmy's renderer, `nvcc`, or another compiler.
@@ -332,9 +336,11 @@ and the result is right, until the buffer ends at the edge of a mapping.
 Added after the hackathon. Emmy's attention Tile gives a thread a few output columns of a few
 query rows, and under `for key` every thread computes those rows' scores `q[row] . k[key]`.
 The threads that hold one row are neighbours in a warp, so a warp computes each score 16 or
-32 times. One lane can compute it and pass it on. Blocking the keys this way is the winning
-entry's idea (see [After the hackathon](#after-the-hackathon-an-l40s)); here it changes no
-result bit.
+32 times. One lane can compute it and pass it on. Blocking the keys this way is the first
+winner's idea, and so are three of the steps below: the softmax by block, the lanes that
+share a key, and the rows given lanes of their own (see
+[Head to head with the winners](#head-to-head-with-the-winners)). Two of them regroup sums
+(`block`, `split`); with those two switched off no result bit changes.
 
 **What lanes share.** Thread `l` of a block holds cell `ctaid * block + l`, so an axis whose
 stride in the cell numbering is a multiple of G has one coordinate on each aligned group of G
@@ -374,8 +380,52 @@ before and after: the split never parts them, or rounding would change.
 `a01_attention` in the simulator: 43786 instructions a thread become 4557, with the same
 output bits.
 
-**Loads in batches.** With the arithmetic gone, a shared loop is a row of loads, and how
-ptxas schedules them decides its time. What we measured on sm_89, reading SASS:
+**Softmax by block** (`block`, `_merge_plan`). The replay keeps the IR's arithmetic: every
+key rescales every sum. Online softmax does not need that. A trip with score `s` and value
+`x` does
+
+```
+g = max(m, s);  alpha = exp(m - g);  beta = exp(s - g);  A = A * alpha + x * beta;  m = g
+```
+
+so `A * exp(m)` is the plain sum of `x * exp(s)`, and over a block of trips, with `M` the max
+of `m` and the block's scores,
+
+```
+A = A * exp(m - M) + sum of x_j * exp(s_j - M);  m = M
+```
+
+The lanes hold the block's scores one each, in registers, so `M` is a butterfly of shuffles
+away (5 for 32 lanes) and no score goes through shared memory. Lane `j` then weighs its own
+key, `beta_j = exp(s_j - M)`, and stores that; every sum is rescaled once a block; and a key
+costs one fma a sum where it cost two multiplies and an fma. The normaliser goes further:
+its `x` is the constant 1, so it is the same on every lane and no lane needs it before the
+loop ends. Each lane keeps a part of it, to which it adds its own key's weight alone, and
+the parts are added up after the loop by one more butterfly. A lane with no key in a short
+last block takes the score -inf, a weight of 0.
+
+The scan is matched statement by statement (the max, the two differences, the two exps, and
+`A * alpha + x * beta` for every sum), and anything else in it leaves the replay in place.
+The result is the same sum rounded elsewhere, so this is the first rewrite here that changes
+output bits; `--disable block` gives the replay back. All 28 shared softmax kernels of the
+test problems take it.
+
+**Lanes that share a key** (`split`, `_split`). A lane reads the key of its trip. Keys stored
+column by column (`kt[d, key]`) put the lanes' elements side by side, and a load across the
+warp reads two cache lines. Keys stored row by row (`k[key, d]`, what
+`scaled_dot_product_attention` gives) put them a row apart, a line for every lane, and the
+load takes that much longer. There S lanes share a key: each reads 64 bytes of its row, one
+line between them, and sums that part of the dot product, and a butterfly over the S lanes
+adds the parts. A block is then G / S keys. S is the row's bytes over 64, kept to at least 4
+keys a block, and not used past 8 values a key (with 14 query rows a thread, twice the
+blocks cost more than the loads saved). It regroups the dot product, so it goes with the
+softmax by block.
+
+**Loads in batches.** (For a kernel without `.minnctapersm 1`; with it, see *One wave of
+blocks* below. In the test problems every shared f32 kernel now has it, so the gates are
+reached with `--disable hint` or a launch of more than 128 blocks.) With the arithmetic gone,
+a shared loop is a row of loads, and how ptxas schedules them decides its time. What we
+measured on sm_89, reading SASS:
 
 * ptxas orders the instructions of a basic block itself, whatever order the PTX has, and
   tends to put a load right before its first use. The warp then waits about 30 ns for each
@@ -405,6 +455,22 @@ the 25 shared f32 attention kernels assemble without spilling. Only loads of f32
 batched: f64 kernels are bound by their arithmetic, and spilled. A gate with no load to hold
 is dropped (`_cold_blocks`).
 
+**One wave of blocks** (`hint`, `unroll`). The gates were a way round ptxas holding registers
+back. `.minnctapersm 1` removes the cause: told that one block a multiprocessor is enough,
+ptxas uses every register a thread can have and issues loads early itself. For a shared
+kernel of f32 data launched as at most 128 blocks (fewer than the multiprocessors of the
+GPUs measured) ptxc now gives the hint and leaves the gates out. Over 17 attention kernels
+that was 0.92x the time of the gates; the gates left out without the hint, 1.39x.
+
+With every register at hand the blocks of a shared loop are also emitted one after the
+other, up to 16 of them, not as a loop: ptxas then starts a block's loads during the block
+before: the faster on 12 of the 13 kernels with more than one block, 0.85x the time on
+those. The thirteenth took twice as long. `a01` holds four query rows of 64 values throughout, more than a thread has
+registers; in a loop each block reloads them, and unrolled ptxas tried to keep them and
+spilled. So a loop is unrolled only when what it reads alike on every trip, and its
+accumulators, leave 32 registers over (`_blocks_unrolled`). Kernels with data other than
+f32 keep the loop and get no hint: unrolled, f64 kernels took from 0.45x to 1.47x the time.
+
 **Which cell a thread runs.** While a Tile's cells do not meet (plain statements, no `lane`
 or `warp`), which thread runs which cell is free. Emmy numbers attention's cells (row block,
 column block, row, column), and a row's 32 columns lie in two blocks: groups of 16. The
@@ -412,17 +478,30 @@ compiler tries every order of the axes, up to 5 axes, and takes the one with the
 group for the loops there are to share; numbered (row block, row, column block, column) a
 row fills a warp (`_placement`). A rasterized Tile is numbered row by row for the same reason.
 
-Each step has a switch, for measuring it (`python compile.py --disable share`, `scan`,
-`batch`, `place`; `ptxc/options.py`), and so do the two rewrites outside lane sharing, `hint`
-and `guard`. If lowering fails with any of them on, the kernel is lowered again with all of
-them off, and a line on stderr says so.
+**Rows with lanes of their own** (`pad`). When a thread holds 3 output columns, a row of 64
+columns has 22 cells, and no aligned group of lanes holds one row, whatever the order. But
+Emmy's launch often has threads to spare: `y_a_16x64x512x64` has 352 cells in two blocks of
+256 threads. Each row is then given 32 lanes. The 10 lanes left over take the place of the
+row's last cell without being it: they compute a key's score like any lane, take part in the
+butterflies, and their stores are switched off by a predicate (`visit_Write`). That kernel
+went from 222 to 23 us. Where the launch has no room for that, a row goes in two parts:
+`v_a_32x64` has 32 rows of 22 cells in 768 threads, so 16 cells of each row go on a group of
+16 lanes and the other 6 on a group of 8, all the first parts and then all the second, whole
+warps of each. The Tile's body is lowered once for each part, with that part's groups, and a
+thread branches to the one its number falls in (10.1 -> 6.0 us; the part with 8 lanes sets
+the time). A part needs at least 8 lanes: `x_a_cross`, rows of 11 cells as 8 + 3, was no
+faster shared in groups of 8 and 4 than not shared.
 
-**What it does not reach.** Seven of the 32 f32 attention problems share nothing. Four split
+Each step has a switch, for measuring it (`python compile.py --disable share`, `scan`,
+`block`, `split`, `batch`, `unroll`, `place`, `pad`; `ptxc/options.py`), and so do `hint` and
+`guard`. `--disable block+split` is the compiler that changes no output bit. If lowering
+fails with any of them on, the kernel is lowered again with all of them off, and a line on
+stderr says so.
+
+**What it does not reach.** Five of the 32 f32 attention problems share nothing. Four split
 the keys across threads and combine with a `WarpShuffle`: the lanes of a warp hold different
-keys of one output, and have no work alike. In three (`x_a_cross`, `v_a_32x64`,
-`y_a_16x64x512x64`) a thread holds 3 output columns, so a row has 11 or 22 cells, and no
-aligned group of lanes holds one row. Kernels that use shared memory themselves (the
-tensor-core ones) are left alone.
+keys of one output, and have no work alike. The fifth is `x_a_cross`, above. Kernels that
+use shared memory themselves (the tensor-core ones) are left alone.
 
 ## f32 math (`fmath.py`)
 
@@ -729,6 +808,9 @@ helped `w_a_512x64` (169 -> 154 us) and slowed `x_a_causal` and `y_a_64x64x256x6
 
 ### After the hackathon: an L40S
 
+(The first round of changes, as of commit `f830871`. The times now, and the race against the
+winners, are in the [next section](#head-to-head-with-the-winners).)
+
 The organizers' [write-up](https://kernelspace.substack.com/p/can-you-beat-nvcc-with-a-rust-ptx)
 names the two winning compilers,
 [shubham-jadhav-FiatLux/emmy-ptx-compiler](https://github.com/shubham-jadhav-FiatLux/emmy-ptx-compiler)
@@ -795,22 +877,89 @@ then only stops ptxas's own pipelining: `a02` 4.9 -> 5.5 us); `ld.volatile` to k
 query's loads in the loop (7% slower over the 25); the hint on every launch of up to 128
 blocks (0.99x over all problems, with about ten kernels 5% to 13% slower).
 
-How this compares with the winners is not measured. Their figures are on the hidden tests
-and the RTX 5090; ptxc's 0.66x of the reference's time (1.52x faster) is over 336 of our own
-problems on an L40S. The first winner's notes give `a01` as 15 -> 7.2 us with lane blocking on
-the hackathon's runner, where ptxc's submission took 41.6 us; ptxc now takes 6.0 us on the
-L40S, where the submission takes 41.5 us. The problem sets, the GPUs and the baselines
-differ, so none of this ranks the compilers. A race would: `tools/gpu_runner.py --compiler a,b`
-takes any script that prints PTX for an IR file.
-
-The winner's notes list more schedule changes than ptxc has: a softmax update per block, a
-key's dot product split across lanes when keys are stored row by row, reductions split across
-the lanes that share them, idle threads put to work, sibling loops fused. The first three
-change the order of a sum, and so its rounding, which ptxc has not done so far.
-
 Two problems over 4.5 us are more than 3% slower than the reference on the L40S, where none
 was on the RTX 5090: `c_i32_m01_matmul_512` (1.07x) and `c_f64_x_r_big_unpinned` (1.03x).
 Both take the submission's time. They have not been looked into.
+
+### Head to head with the winners
+
+The section above ended without a comparison: the winners' figures were on other problems
+and another GPU. Both winning compilers are public, and so, since the event, is the
+organizers' hidden set (11 problems, `problems/hidden`). So they were raced:
+`tools/gpu_runner.py` takes any script that prints PTX for an IR file, and each winner's
+`compile.py` ran unchanged, at its repository's head, as an unprivileged user without network
+access. Winner 1 is shubham-jadhav-FiatLux/emmy-ptx-compiler at `36a6138`, winner 2
+N00bcak/emmy-hackathon-2026 at `26da042`.
+
+**The first race** (ptxc as of the section above): ptxc passed all 347 of its problems and
+the 11 hidden ones, winner 1 all but one, winner 2 238 of 347 (it does not take f16, f64 or
+i32). On the hidden set 8 of the 11 problems run at the launch floor under every compiler,
+and the one that tells them apart is attention: winner 1 6.5 us, ptxc 9.5, winner 2 11.4,
+the reference 64.6. Over the 32 f32 attention problems winner 1 took 0.71x ptxc's time, and
+elsewhere in f32 the two were level. So the answer then was no: on what the hackathon
+measured, winner 1 was the faster.
+
+**What winner 1 did that ptxc did not**, read from its design notes and from what its
+`--report` says of each kernel, and what was taken from it, each step raced on the 33
+attention problems (ptxc's time over winner 1's after it):
+
+1. The softmax updated once for a block of keys, the normaliser as parts (`block`): 1.26x.
+   ptxc had kept the IR's update per key for the sake of equal bits; that costs two
+   multiplies and an fma a key and sum, against one fma.
+2. `.minnctapersm 1` for shared kernels too, the gates left out, and the blocks unrolled
+   where registers allow (`hint`, `unroll`): 1.13x. ptxc had the hint only for kernels
+   without sharing, because with the gates it gained nothing there. The gates were the
+   reason.
+3. Rows of 22 cells given 32 lanes (`pad`): `y_a_16x64x512x64` 222 -> 23 us, which the mean
+   over 33 feels: 1.05x.
+4. Several lanes for a key stored by rows (`split`): 1.00x. Up to 16 blocks unrolled where
+   the limit had been 8: 0.98x.
+5. Rows in two parts where 32 lanes do not fit (`pad`): 0.97x.
+
+How each works is under [Lanes that share work](#lanes-that-share-work-lanespy). ptxc kept
+what it had and winner 1 lacks: cells renumbered so that a row fills a warp (winner 1 shares
+`a01` in groups of 16 lanes, ptxc in 32: 4.2 against 6.2 us), f64 and f16 kernels shared the
+same way, and a mode that changes no bit (`--disable block+split`).
+
+**The race now**, six compilers in one run on an L40S, 4 rounds: ptxc, ptxc as of the
+section above, the submission, the two winners and the reference, on 358 problems.
+
+| | ptxc | winner 1 | winner 2 | ptxc as submitted |
+|---|---|---|---|---|
+| problems passed, of 358 | 358 | 357 | 249 | 358 |
+| time / reference, the 11 hidden problems | 0.79x | 0.81x | 0.85x | 0.98x |
+| `h_a1_attention_96`, the hidden attention problem | 5.6 us | 6.6 us | 11.5 us | 56.6 us |
+| time / reference, the 32 f32 attention problems | 0.14x | 0.14x | 0.27x (31) | 0.55x |
+| time / reference, the 149 f32 problems | 0.63x | 0.64x | 0.75x (144) | 0.86x |
+| faster than the reference, over the 240 all six pass | 1.36x | 1.33x | 1.20x | 1.12x |
+| ptxc's time over this compiler's, f32 problems | | 0.98x | 0.84x | 0.74x |
+| ptxc's time over this compiler's, all it passes | | 0.90x | 0.88x | 0.74x |
+
+Against winner 2 ptxc is ahead by any of these. Against winner 1 it is level with a small
+lead, and not ahead on every kernel: of the 36 f32 problems that take either over 4.5 us,
+ptxc is faster by more than 3% on 11 and slower on 16, and the mean favours ptxc (0.91x over
+those 36) because its leads are larger (`w_a_512x64` 12.3 against 25.9 us, `a01` 4.2 against
+6.2). No problem over 4.5 us is more than 3% slower than it was in the section above.
+TIMINGS.md has every table, the 16 and the 11 among them.
+
+**Where winner 1 is still ahead**, and why:
+
+* `x_a_cross` (28.1 against 19.0 us): rows of 11 cells. Winner 1 shares them in groups of 8
+  and 4 lanes. Here that was no faster than not sharing, so ptxc does not.
+* `r02_big_sum` (6.6 against 5.2 us): winner 1 gives each cooperating thread a contiguous
+  chunk of the input, which loads as vectors, where the IR strides. That regroups the sum.
+  ptxc keeps the stride.
+* `v_a_32x64` (6.0 against 4.8 us): the part of a row on 8 lanes sets the time.
+* `w_m_skinny` (14.8 against 12.0 us): winner 1 has the launch's idle threads share each
+  cell's dot product.
+* `m01_matmul_512` (16.3 against 14.4 us): winner 1 computes two cells a thread, which share
+  their loads.
+* Eleven more are behind by 3% to 13%, not looked into.
+
+None of this ranks the compilers as the organizers did. Their figures (winner 1 1.34x and
+winner 2 1.24x faster than their nvcc build) are over 257 tests that are not published, on
+an RTX 5090. These are 358 problems of which 347 are this repository's own, on an L40S,
+against NVRTC's build of the reference.
 
 ## Testing
 
@@ -853,16 +1002,21 @@ Both take the submission's time. They have not been looked into.
   bad input stops the compiler with a message; `cse.py` merges a repeat and keeps one whose
   source changed or that follows a label. For lane sharing: a row fills a warp, the slots fit
   static shared memory, every gate keeps a load, switching `share` off leaves no trace, and
-  two attention kernels give the same bits in the simulator with each rewrite off in turn.
-  For the other rewrites: which launches get `.minnctapersm`, a `roll` that reads only inside
-  its buffer, and a rewrite that fails being left out. The tests set `PTXC_STRICT=1`, so on
-  the repo's own kernels a rewrite that fails is a failure, not a fallback.
+  four attention kernels give the bits of the unshared kernel in the simulator with `block`
+  and `split` off and each other rewrite off in turn (one has threads without a cell, one
+  its rows in two parts, one its keys stored by rows). The rewrites that regroup sums are
+  checked against the problems' tolerances: the softmax by block, lanes that share a key, a
+  row of 22 cells on 32 lanes, a row in two parts, and which loops are unrolled. For the
+  other rewrites: which launches get `.minnctapersm`, a `roll` that reads only inside its
+  buffer, and a rewrite that fails being left out. The tests set `PTXC_STRICT=1`, so on the
+  repo's own kernels a rewrite that fails is a failure, not a fallback.
 * `ptxsim/` (added after the hackathon) runs a module's PTX without a GPU: every thread of
   the launch on numpy, the outputs compared with `expected.npz` (`python tools/simulate.py`).
   It shares no code with ptxc. It also reports what a GPU leaves undefined and a run on a
   GPU may never show: an access outside a buffer or misaligned, shared memory read before it
   is written or while a `cp.async` fills it, shared accesses no barrier orders, a shuffle
-  from an absent lane, a register read before it is written. All 382 kernels pass in it.
+  from an absent lane, a register read before it is written. All 393 kernels pass in it (382
+of this repository's problems and the 11 of the hidden set).
   It found two kinds of read outside a buffer, both harmless on the runner and both fixed:
   fragment reads past the last row of an operand in f16 attention on tensor cores (now
   clamped), and the candidates a `roll` loads and does not select (now one load at the
@@ -888,10 +1042,18 @@ Both take the submission's time. They have not been looked into.
   block-scaled fp4 and byte-slab loads are not implemented either.
 * f8 and other narrow dtypes are not supported; f64 is computed in f32 unless `--exact-f64`
   is given, and f64 transcendental functions are computed in f32 either way (above).
-* Lane sharing needs a row of the Tile on an aligned group of lanes. Kernels that split the
-  keys across threads, and those where a thread holds 3 output columns, share nothing (7 of
-  the 32 f32 attention problems): `y_a_16x64x512x64` takes 221.5 us, the submission's 228.3.
-  f64 loads are not batched. The register budget of the batches was set on sm_89 with one
-  ptxas.
+* Lane sharing needs a row of the Tile on aligned groups of at least 8 lanes. Kernels that
+  split the keys across threads, and `x_a_cross` (rows of 11 cells), share nothing: 5 of the
+  32 f32 attention problems. Kernels with data other than f32 share lanes as they did in
+  December: no hint, no unrolled blocks, no lanes sharing a key.
+* With `block` and `split` on (the default) attention's results differ in rounding from the
+  IR's order of operations; `--disable block+split` keeps it. Reductions and matmuls keep
+  the IR's order either way, which is where winner 1 is ahead on a few
+  ([Head to head](#head-to-head-with-the-winners)).
+* The limits of the new rules (128 blocks for the hint where lanes share, 16 unrolled blocks,
+  32 registers to spare, 64 bytes of a row a lane) were set on an L40S with one ptxas, on
+  this repository's problems. `.minnctapersm 1` lets a block take a multiprocessor's whole
+  register file, so on a GPU with fewer multiprocessors than the launch has blocks (128 at
+  most where lanes share) the blocks run in turns.
 * An unknown statement, op or dtype stops the compiler with a message on stderr and a nonzero
   exit, and never produces wrong PTX silently.

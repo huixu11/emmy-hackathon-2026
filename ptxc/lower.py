@@ -25,7 +25,7 @@ from .fmath import ONE
 from .index import ZERO, IndexCompiler, Lin
 from .irtree import defines, names_used, statements, string_leaves, walk
 from .kernel import Kernel
-from .lanes import Lanes, cell_strides
+from .lanes import Lanes, cell_strides, padded_strides
 from .loops import Loops
 from .ptx import PtxBuilder, address, is_register, register_class, render_module, vector
 from .scope import Scopes
@@ -40,6 +40,20 @@ _SMEM_POOL = "sh_pool"
 # 4 us that share no lanes, on an L40S, 0.94x the time with 1 block, 0.91x with 2 to 4, 0.98x
 # with 5 to 16, and 1.00x to 1.03x with 17 to 128.
 _ONE_WAVE = 16
+# Where lanes share work the hint decides how the loops load (lanes._ahead), and there it was a
+# gain up to the largest launch measured, 128 blocks: fewer than an RTX 5090 (170) or an L40S
+# (142) has multiprocessors, so no two blocks need one.
+_ONE_WAVE_SHARED = 128
+
+
+def one_wave(kernel: Kernel, shared: bool) -> bool:
+    """Does `kernel` get .minnctapersm 1? `shared`: its lanes share work (then only with f32
+    data throughout: lanes._ahead)."""
+    if not options.on("hint") or kernel.grid is None:
+        return False
+    if not shared:
+        return kernel.grid <= _ONE_WAVE
+    return kernel.grid <= _ONE_WAVE_SHARED and all(dt.dtype(b.dtype) is dt.F32 for b in kernel.buffers.values())
 _GLOBAL_ALIGN = 16  # buffer base alignment; the IR's own v4 accesses rely on at least this
 
 
@@ -96,6 +110,7 @@ class KernelLowering(Loops, Lanes, TensorCores):
         # kernel's loops used.
         self.lane_slot = lane_slot
         self.lane_need = 0
+        self._has_cell: str | None = None  # the predicate of a lane with a cell, where not all have one
         self._cold: list[str] = []  # the labels the gates branch to (lanes._gate)
         self._held = 0  # values the loads of the shared loop being emitted may hold ahead (lanes.Plan)
         self._frags: dict[str, list[list[str]]] = {}  # fragment array -> registers of each fragment
@@ -126,9 +141,7 @@ class KernelLowering(Loops, Lanes, TensorCores):
             shared_decls + self._late_shared,
             self.b,
             max_threads=self.kernel.block,
-            # Not where lanes share work: those loops budget their registers themselves (lanes.py).
-            one_wave=(options.on("hint") and self.kernel.grid is not None and self.kernel.grid <= _ONE_WAVE
-                      and not self.lane_need),
+            one_wave=one_wave(self.kernel, bool(self.lane_need)),
         )
 
     def _plan_shared(self) -> list[str]:
@@ -235,34 +248,80 @@ class KernelLowering(Loops, Lanes, TensorCores):
         tid = derive("b32", "mov.u32", "%tid.x")
         gid = derive("b32", "mad.lo.s32", derive("b32", "mov.u32", "%ctaid.x"),
                      derive("b32", "mov.u32", "%ntid.x"), tid)
+        self._tile_top = {id(stmt) for stmt in tile.body}
+        raster, order, pad = self._placement(tile, extents, _raster_pair(tile, extents))
+        parts = [None] if pad is None else [(pad[0], *part) for part in pad[1]]
+        rows = 0
+        if pad is not None:  # a row has lanes of its own, not all of them with a cell (lanes._placement)
+            rows = cells // math.prod(extents[i] for i in padded_strides(extents, order, pad[0], 1)[1])
+            cells = rows * sum(part[2] for part in parts)
         launched = self.kernel.launched_threads
         if launched is None or launched > cells:
             # The guard is not in the IR: the launch may carry more threads than cells.
             self.b.emit("bra", self._exit(), guard=derive("pred", "setp.ge.s32", gid, cells))
         self.idx.assume(gid, Fact(0, cells - 1))  # past the guard, or no thread beyond the cells
 
-        self._tile_top = {id(stmt) for stmt in tile.body}
-        raster, order = self._placement(tile, extents, _raster_pair(tile, extents))
-        self._lane_group = self._tile_lane_groups(tile, extents, raster, order)
-        with self.scopes.nested():
-            for axis, extent, coord in zip(tile.axes, extents, self._decode_cell(extents, gid, raster, order)):
-                if coord.reg is not None and coord.const == 0:
-                    self.idx.assume(coord.reg, Fact(0, extent - 1))
-                self.scopes.define(axis.name, coord)
-            used = names_used(tile.body)
-            if "lane" in used:
-                self.scopes.define("lane", Lin(derive("b32", "and.b32", tid, 31)))
-            if "warp" in used:
-                self.scopes.define("warp", Lin(derive("b32", "shr.u32", tid, 5)))
-            self._stmts(tile.body)
+        def body(part) -> None:
+            self._lane_group = self._tile_lane_groups(tile, extents, raster, order, part and (part[0], part[2], part[3]))
+            self._has_cell = None
+            with self.scopes.nested():
+                coords = self._decode_cell(extents, gid, raster, order, part, rows)
+                for axis, extent, coord in zip(tile.axes, extents, coords):
+                    if coord.reg is not None and coord.const == 0:
+                        self.idx.assume(coord.reg, Fact(0, extent - 1))
+                    self.scopes.define(axis.name, coord)
+                used = names_used(tile.body)
+                if "lane" in used:
+                    self.scopes.define("lane", Lin(derive("b32", "and.b32", tid, 31)))
+                if "warp" in used:
+                    self.scopes.define("warp", Lin(derive("b32", "shr.u32", tid, 5)))
+                self._stmts(tile.body)
+
+        if len(parts) == 1:
+            body(parts[0])
+            return
+        # The body once for each part of a row: a thread runs the one its number falls in.
+        before = self.b.mark()
+        for part in parts[:-1]:
+            (after,) = self.b.labels("cells")
+            self.b.emit("bra", after, guard=derive("pred", "setp.ge.s32", gid, part[1] + rows * part[2]))
+            with self.scopes.nested(hoist=before):
+                body(part)
+            self.b.emit("bra", self._exit())
+            self.b.place(after)
+        with self.scopes.nested(hoist=before):
+            body(parts[-1])
 
     def _decode_cell(self, extents: list[int], gid: str, raster: tuple[int, int, int] | None,
-                     order=None) -> list[Lin]:
+                     order=None, pad=None, rows: int = 0) -> list[Lin]:
         """Every axis coordinate of this thread's cell. The cells are numbered row-major (the
         last axis fastest, or `order`'s: lanes._placement), except for a rasterized (m, n)
         block pair (_raster_pair): there consecutive CTAs walk `raster_group` tiles of the
         grouped axis first, so they reuse operand slabs from L2."""
         idx = self.idx
+        if pad is not None:
+            # Rows with lanes of their own (lanes._placement): `rows` rows of `lanes` lanes from
+            # thread `start` on, which hold `cells` cells of a row from cell `offset` on. The
+            # lane within its row picks the cell, and the lanes past the last of them take
+            # that cell's place without being it.
+            count, start, lanes, offset, cells = pad
+            strides, fast = padded_strides(extents, order, count, lanes)
+            local = idx.derive("b32", "sub.s32", gid, start)
+            idx.assume(local, Fact(0, rows * lanes - 1))
+            within = idx.derive("b32", "and.b32", local, lanes - 1)
+            idx.assume(within, Fact(0, lanes - 1))
+            cell = within
+            if cells < lanes:
+                self._has_cell = idx.derive("pred", "setp.lt.s32", within, cells)
+                cell = idx.derive("b32", "min.s32", within, cells - 1)
+                idx.assume(cell, Fact(0, cells - 1))
+            listed = list(order) if order is not None else list(range(len(extents)))
+            first = {listed[0], fast[0]}  # the slowest axis of the rows, and of a row: no wrap
+            padded = []
+            for i, (stride, extent) in enumerate(zip(strides, extents)):
+                coord = self._udiv(Lin(cell, offset) if i in fast else Lin(local), stride)
+                padded.append(coord if i in first else self._urem(coord, extent))
+            return padded
         strides = cell_strides(extents, order)
         slowest = order[0] if order is not None else 0
         coords: dict[int, Lin] = {}
@@ -586,10 +645,12 @@ class KernelLowering(Loops, Lanes, TensorCores):
         pos = 0
         for width in widths:
             space, addr = self._address(write.output, Lin(flat.reg, flat.const + pos))
+            # A lane without a cell of its own (padded rows, _decode_cell) stores nothing.
             if write.atomic:
-                self.b.emit(f"red.{space}.{dt.atomic_add(d)}", addr, values[pos])
+                self.b.emit(f"red.{space}.{dt.atomic_add(d)}", addr, values[pos], guard=self._has_cell)
             else:
-                self.b.emit(f"st.{space}{dt.vec_suffix(width)}.{d.mem}", addr, vector(values[pos:pos + width]))
+                self.b.emit(f"st.{space}{dt.vec_suffix(width)}.{d.mem}", addr, vector(values[pos:pos + width]),
+                            guard=self._has_cell)
             pos += width
 
     # ---- shared memory, barriers, cross-thread combines ------------------------------------

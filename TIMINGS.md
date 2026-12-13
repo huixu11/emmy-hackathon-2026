@@ -1,6 +1,6 @@
 # Per-problem timings
 
-ptxc's kernel times against Emmy's own CUDA for the same problems, on the hackathon's GPU runner (RTX 5090), as submitted. What changed since, measured on an L40S, is in the last section, [After the hackathon](#after-the-hackathon-an-nvidia-l40s). A ratio below 1 means ptxc is faster; "faster" and "slower" mean by more than 3%, about the run-to-run noise.
+ptxc's kernel times against Emmy's own CUDA for the same problems, on the hackathon's GPU runner (RTX 5090), as submitted. What changed since, measured on an L40S, is in the last two sections: [After the hackathon](#after-the-hackathon-an-nvidia-l40s) (lane sharing, December 2026) and [Head to head with the winning compilers](#head-to-head-with-the-winning-compilers-an-nvidia-l40s), which is the repository as it is now. A ratio below 1 means ptxc is faster; "faster" and "slower" mean by more than 3%, about the run-to-run noise.
 
 | set | problems | geometric mean, ours / reference | faster | within 3% | slower |
 |---|---|---|---|---|---|
@@ -462,7 +462,7 @@ The longest are f64 attentions whose fully unrolled module, with integer f64 rea
 
 ## After the hackathon: an NVIDIA L40S
 
-Everything above is the hackathon's state, measured on the organizers' RTX 5090 runner, which is gone. In December 2026 the compiler gained lane sharing (`ptxc/lanes.py`; DESIGN.md, "Lanes that share work") and three smaller changes, and all 347 problems were run again on an NVIDIA L40S (sm_89) rented from Modal (`tools/gpu_runner.py`). Three compilers took turns on one GPU in one container: `compile.py` as it is now, the hackathon submission (commit 5e09eb8), and Emmy's own CUDA through NVRTC. All 347 pass with both versions of ptxc; the reference fails the same 11 as before.
+Everything above is the hackathon's state, measured on the organizers' RTX 5090 runner, which is gone. This section is the state of commit `f830871`; the compiler has changed again since, and the [next section](#head-to-head-with-the-winning-compilers-an-nvidia-l40s) has its times now. In December 2026 the compiler gained lane sharing (`ptxc/lanes.py`; DESIGN.md, "Lanes that share work") and three smaller changes, and all 347 problems were run again on an NVIDIA L40S (sm_89) rented from Modal (`tools/gpu_runner.py`). Three compilers took turns on one GPU in one container: `compile.py` as it was then ("now" in this section), the hackathon submission (commit 5e09eb8), and Emmy's own CUDA through NVRTC. All 347 pass with both versions of ptxc; the reference fails the same 11 as before.
 
 | set | problems | now / reference | submission / reference | now / submission |
 |---|---|---|---|---|
@@ -600,3 +600,140 @@ On the RTX 5090 no problem was more than 3% slower than the reference. On the L4
 * **Time:** `modal run tools/gpu_runner.py --compiler "compile.py,<the submission's compile.py>,tools/reference.py" --rounds 4 --iters 100`. Each kernel is launched 100 times back to back after a warmup, with one wait at the end, and the time is per launch: the median of 9 such rounds. A problem's three compilers run one after another, in alternating order over 4 rounds, and each figure is the lowest of its 4.
 * **Same bits:** lane sharing changes which thread computes a value, never how. For each of the 50 problems it changed, `ptxsim` ran the new module and the module with sharing off (`--disable share`) and compared every output bit: 50 the same. All 382 kernels pass in the simulator with its checks on: no access outside a buffer, no shared memory read before it is written or without a barrier, no register read before it is written.
 * **Registers:** every module lane sharing changed was assembled and its SASS read for spills. No f32 module spills more than one register. 16 f64 modules spill, 12 of them the `--exact-f64` build, which the timings do not use.
+
+## Head to head with the winning compilers: an NVIDIA L40S
+
+The state of the repository now. The organizers' write-up names two winning compilers, and both are public: [shubham-jadhav-FiatLux/emmy-ptx-compiler](https://github.com/shubham-jadhav-FiatLux/emmy-ptx-compiler) (here *winner 1*, at commit `36a6138`) and [N00bcak/emmy-hackathon-2026](https://github.com/N00bcak/emmy-hackathon-2026) (*winner 2*, at `26da042`). This race has six compilers take turns on one GPU: ptxc now, ptxc as the section above measured it (commit `f830871`), ptxc as submitted (`5e09eb8`), the two winners with their default flags, and the reference (Emmy's CUDA through NVRTC). The problems are the 347 above and the 11 of the organizers' hidden set, which they published after the event (`problems/hidden`): 358.
+
+| compiler | problems passed | what fails |
+|---|---|---|
+| ptxc now | 358 | |
+| ptxc, the section above | 358 | |
+| ptxc as submitted | 358 | |
+| winner 1 | 357 | `c_f64_x_a_cross`: ptxas rejects the module |
+| winner 2 | 249 | 105 problems outside the five f32 categories, most in f16, f64 or i32, data types the hackathon did not ask for; and 4 of the 149 f32 ones: `x_a_causal` does not compile, and `v_p_gelu_tanh`, `x_p_sin_wide` and `x_p_fma_5000` come out outside this repository's tolerances (by 5e-6, 8e-6 and 1e-6) |
+| reference | 347 | the 11 it always fails |
+
+Time as a multiple of another compiler's, geometric mean over the problems both pass (in brackets how many, when not all):
+
+| set | problems | ptxc / reference | winner 1 / reference | winner 2 / reference | ptxc / winner 1 | ptxc / winner 2 |
+|---|---|---|---|---|---|---|
+| pointwise | 49 | 1.00× | 1.04× | 1.00× (45) | 0.96× | 1.00× (46) |
+| reductions | 23 | 0.96× | 0.94× | 0.97× | 1.02× | 0.99× |
+| matmul | 23 | 0.88× | 0.90× | 1.01× | 0.97× | 0.87× |
+| fused | 22 | 0.96× | 0.95× | 0.99× | 1.01× | 0.97× |
+| attention | 32 | 0.14× | 0.14× | 0.27× (31) | 0.97× | 0.51× (31) |
+| data types | 19 | 1.00× | 1.02× | 1.01× (13) | 0.99× | 0.99× (16) |
+| f16 matmul on tensor cores | 9 | 0.99× | 0.99× | none passes | 1.00× | none passes |
+| f16 attention on tensor cores | 9 | 0.81× | 0.95× | 1.02× (1) | 0.85× | 0.31× (1) |
+| the open problems in f16, f64 and i32 | 39 | 0.80× | 0.86× | 1.00× (24) | 0.93× | 0.94× (26) |
+| attention and reductions in f16 and f64 | 98 | 0.44× | 0.61× | 1.00× (27) | 0.73× | 0.94× (30) |
+| ops no other problem uses | 24 | 1.00× | 1.00× | 1.00× (20) | 1.00× | 1.00× (20) |
+| the organizers' hidden set | 11 | 0.79× | 0.81× | 0.85× | 0.97× | 0.93× |
+| **all f32 (the five categories)** | 149 | 0.63× | 0.64× | 0.75× (144) | 0.98× | 0.84× (145) |
+| **all** | 358 | 0.63× | 0.71× | 0.84× (240) | 0.90× | 0.88× (249) |
+
+Over the 240 problems that all six pass, ptxc is 1.36× faster than the reference, winner 1 1.33×, winner 2 1.20×, ptxc as of the section above 1.29× and ptxc as submitted 1.12×.
+
+**Against winner 1 this is a tie with a small lead, not a win on every kernel.** Over the 149 f32 problems ptxc takes 0.98× its time. Of the 36 that take either compiler over 4.5 µs, ptxc is faster by more than 3% on 11, slower by more than 3% on 16 and within 3% on 9; the leads are larger than the deficits (those 36: 0.91×). Outside f32 ptxc leads by more, on the f64 problems above all, where winner 1's lane blocking does not apply.
+
+### The hidden set (11 problems)
+
+Eight of the 11 run at the launch floor of this GPU, about 3.3 µs, whatever the compiler. The times differ on the attention problem.
+
+| problem | ptxc now (µs) | ptxc as submitted | winner 1 | winner 2 | reference |
+|---|---|---|---|---|---|
+| `h_a1_attention_96` | 5.57 | 56.61 | 6.63 | 11.54 | 64.89 |
+| `h_m2_matmul_tall` | 9.72 | 9.68 | 9.79 | 9.84 | 10.03 |
+| `h_m1_matmul_256` | 5.38 | 5.34 | 5.59 | 5.37 | 5.34 |
+| `h_r3_sq_sum` | 3.24 | 3.37 | 3.31 | 3.35 | 3.51 |
+| `h_r1_sum_4096` | 3.29 | 3.32 | 3.35 | 3.38 | 3.36 |
+| `h_f1_layerscale` | 3.27 | 3.30 | 3.35 | 3.29 | 3.36 |
+| `h_p2_abs_scale` | 3.26 | 3.35 | 3.31 | 3.30 | 3.34 |
+| `h_p3_sigmoid` | 3.33 | 3.28 | 3.30 | 3.31 | 3.33 |
+| `h_r2_row_mean` | 3.30 | 3.33 | 3.29 | 3.33 | 3.30 |
+| `h_p1_sub` | 3.28 | 3.51 | 3.33 | 3.28 | 3.29 |
+| `h_f2_softmax_512` | 3.23 | 3.22 | 3.26 | 3.28 | 3.24 |
+
+### f32 attention (32 problems)
+
+By ptxc's time over winner 1's.
+
+| problem | ptxc now (µs) | the section above | winner 1 | winner 2 | reference | now / winner 1 |
+|---|---|---|---|---|---|---|
+| `w_a_512x64` | 12.34 | 22.93 | 25.88 | 34.27 | 380.75 | 0.48× |
+| `a01_attention` | 4.24 | 6.01 | 6.16 | 3.94 | 80.00 | 0.69× |
+| `y_a_64x64x256x64` | 9.36 | 16.49 | 12.65 | 20.46 | 263.77 | 0.74× |
+| `y_a_32x128x256x64` | 21.05 | 20.96 | 26.09 | 35.00 | 35.87 | 0.81× |
+| `y_s_2x2x64x32` | 7.15 | 11.35 | 8.64 | 7.90 | 79.98 | 0.83× |
+| `v_a_rect` | 5.72 | 8.54 | 6.45 | 8.16 | 38.87 | 0.89× |
+| `y_s_2x2x32x32` | 11.67 | 31.13 | 13.00 | 17.04 | 496.67 | 0.90× |
+| `y_a_256x32x256x32` | 4.78 | 7.83 | 5.05 | 7.30 | 83.74 | 0.95× |
+| `w_a_sdpa` | 4.44 | 7.12 | 4.64 | 10.69 | 49.40 | 0.96× |
+| `y_a_64x32x16x32` | 3.45 | 3.46 | 3.50 | 3.64 | 3.81 | 0.98× |
+| `x_a_48x80x40` | 5.90 | 5.94 | 5.99 | 7.11 | 7.12 | 0.99× |
+| `x_a_long_kv` | 67.31 | 98.50 | 68.00 | 1138.46 | 2006.42 | 0.99× |
+| `x_a_16` | 3.30 | 3.32 | 3.33 | 5.63 | 4.92 | 0.99× |
+| `y_s_2x4x16x64` | 3.35 | 3.33 | 3.35 | 3.39 | 16.43 | 1.00× |
+| `y_a_64x64x32x64` | 3.35 | 3.36 | 3.34 | 3.34 | 15.03 | 1.00× |
+| `y_s_1x2x48x64` | 4.46 | 8.84 | 4.44 | 9.47 | 30.63 | 1.01× |
+| `y_s_2x2x32x64` | 3.31 | 4.49 | 3.28 | 3.47 | 29.63 | 1.01× |
+| `x_a_sdpa_b2h4` | 3.32 | 3.46 | 3.29 | 3.35 | 12.84 | 1.01× |
+| `a02_attention_128` | 3.96 | 4.86 | 3.87 | 4.28 | 31.48 | 1.02× |
+| `y_a_16x64x512x64` | 22.58 | 221.94 | 22.00 | 403.67 | 442.13 | 1.03× |
+| `y_a_32x64x64x64` | 3.94 | 5.54 | 3.83 | 4.10 | 66.07 | 1.03× |
+| `y_s_1x1x256x64` | 40.18 | 43.42 | 38.94 | 129.02 | 289.96 | 1.03× |
+| `x_a_causal` | 5.11 | 8.64 | 4.94 | fails | 24.73 | 1.03× |
+| `y_s_4x2x32x64` | 4.57 | 6.60 | 4.38 | 61.56 | 34.72 | 1.04× |
+| `v_a_256x16` | 9.19 | 9.13 | 8.70 | 10.09 | 8.73 | 1.06× |
+| `y_a_96x64x96x48` | 5.80 | 7.84 | 5.46 | 4.65 | 60.82 | 1.06× |
+| `y_s_1x8x64x32` | 5.77 | 8.13 | 5.43 | 11.02 | 24.96 | 1.06× |
+| `y_s_1x4x128x64` | 7.41 | 11.96 | 6.81 | 8.91 | 122.20 | 1.09× |
+| `y_a_48x32x48x32` | 4.32 | 5.82 | 3.95 | 26.72 | 17.97 | 1.09× |
+| `y_a_128x64x128x64` | 5.31 | 6.59 | 4.75 | 4.95 | 80.89 | 1.12× |
+| `v_a_32x64` | 5.96 | 10.10 | 4.76 | 27.29 | 23.08 | 1.25× |
+| `x_a_cross` | 28.14 | 28.11 | 19.02 | 102.14 | 112.66 | 1.48× |
+
+### Where ptxc trails winner 1 (f32, over 4.5 µs, by more than 3%): 16 problems
+
+| problem | ptxc (µs) | winner 1 (µs) | ptxc / winner 1 | what winner 1 does |
+|---|---|---|---|---|
+| `x_a_cross` | 28.14 | 19.02 | 1.48× | rows of 11 cells; winner 1 shares them on groups of 8 and 4 lanes, here groups under 8 lanes did not pay and the kernel shares nothing |
+| `r02_big_sum` | 6.55 | 5.23 | 1.25× | winner 1 gives each thread a contiguous chunk of the input (vector loads), regrouping the sum |
+| `v_a_32x64` | 5.96 | 4.76 | 1.25× | rows of 22 cells in two parts (16 + 8 lanes): the part of 8 lanes sets the kernel's time |
+| `w_m_skinny` | 14.83 | 11.96 | 1.24× | winner 1 has the launch's idle threads share each cell's dot product |
+| `m01_matmul_512` | 16.32 | 14.35 | 1.14× | winner 1 computes two cells a thread, which share their loads |
+| `w_f_swiglu` | 5.82 | 5.17 | 1.13× |  |
+| `y_a_128x64x128x64` | 5.31 | 4.75 | 1.12× |  |
+| `y_s_1x4x128x64` | 7.41 | 6.81 | 1.09× |  |
+| `x_f_colnorm` | 5.54 | 5.20 | 1.06× |  |
+| `y_s_1x8x64x32` | 5.77 | 5.43 | 1.06× |  |
+| `y_a_96x64x96x48` | 5.80 | 5.46 | 1.06× |  |
+| `w_f_softmax_dim0` | 12.59 | 11.88 | 1.06× |  |
+| `v_a_256x16` | 9.19 | 8.70 | 1.06× |  |
+| `y_s_4x2x32x64` | 4.57 | 4.38 | 1.04× |  |
+| `x_a_causal` | 5.11 | 4.94 | 1.03× |  |
+| `y_s_1x1x256x64` | 40.18 | 38.94 | 1.03× |  |
+
+### Where it leads (same bounds): 11 problems
+
+| problem | ptxc (µs) | winner 1 (µs) | ptxc / winner 1 |
+|---|---|---|---|
+| `z_p_pow_frac_big` | 3.32 | 22.30 | 0.15× |
+| `x_m_linear_bias` | 13.26 | 42.45 | 0.31× |
+| `w_a_512x64` | 12.34 | 25.88 | 0.48× |
+| `a01_attention` | 4.24 | 6.16 | 0.69× |
+| `y_a_64x64x256x64` | 9.36 | 12.65 | 0.74× |
+| `y_a_32x128x256x64` | 21.05 | 26.09 | 0.81× |
+| `y_s_2x2x64x32` | 7.15 | 8.64 | 0.83× |
+| `v_a_rect` | 5.72 | 6.45 | 0.89× |
+| `y_s_2x2x32x32` | 11.67 | 13.00 | 0.90× |
+| `y_a_256x32x256x32` | 4.78 | 5.05 | 0.95× |
+| `w_a_sdpa` | 4.44 | 4.64 | 0.96× |
+
+### How these were measured
+
+* **One run, six compilers.** `tools/gpu_runner.py --compiler a,b,c,d,e,f --rounds 4 --iters 100` on one NVIDIA L40S from Modal: every problem runs under each compiler in turn in one container, the order reversed on alternate rounds, and a compiler's time is the lowest of its 4 rounds. Times of different runs do not compare (the launch floor moves from container to container), so only ratios within this run are given.
+* **The winners' compilers** were cloned at the commits named above and run unchanged with their default flags (`python compile.py kernel.ir.json`), as the organizers' runner called them; each ran as an unprivileged user without network access. Their PTX was assembled by the same ptxas (13.x, `-arch=sm_89`) as ptxc's.
+* **Not the organizers' figures.** Their write-up reports the winners as 1.34× and 1.24× faster than their NVCC build over 257 tests on an RTX 5090. The 257 tests are not published (the hidden set in the repository has 11 problems), the GPU here is an L40S, and the reference here is NVRTC's build of Emmy's CUDA. The ranking of the three compilers here is this run's.
+* **Results differ in rounding** from the section above for attention: online softmax is now updated once for a block of keys (`--disable block+split` gives the bits of the unshared kernel, which the unit tests check in the simulator). All 358 problems pass their tolerances on the GPU, and every kernel passes in `ptxsim` with its checks on (15/15, 11/11, 23/23 and 332/332 by folder).
