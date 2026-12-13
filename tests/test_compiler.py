@@ -10,6 +10,8 @@ The checks on the GPU are tools/run_problems.py and tools/run_packed.py.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -19,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -27,12 +30,17 @@ sys.path.insert(0, str(REPO))
 
 from ptxc import PTX_LIMIT, CompileError, compile_file  # noqa: E402
 from ptxc import dtypes as dt  # noqa: E402
+from ptxc import options  # noqa: E402
 from ptxc.cse import eliminate_common_subexpressions  # noqa: E402
+from ptxc.lanes import Lanes, cell_strides  # noqa: E402
 from ptxc.ptx import Instr, PtxBuilder  # noqa: E402
+from ptxsim import SimError, run, run_problem  # noqa: E402
 
 PROBLEM_DIRS = [REPO / "problems", REPO / "tests/problems", REPO / "tests/problems_packed"]
 KERNELS = sorted(ir for d in PROBLEM_DIRS if d.exists() for ir in d.glob("*/*.ir.json"))
 PTXAS = os.environ.get("PTXAS") or shutil.which("ptxas")
+# A rewrite that fails on a kernel here is a bug to see, not one for compile_file to step around.
+os.environ.setdefault("PTXC_STRICT", "1")
 
 
 def _launch(ir: Path) -> dict:
@@ -263,6 +271,231 @@ class CommonSubexpressions(unittest.TestCase):
         for lines in (changed, labelled, twice):
             with self.subTest(lines=lines):
                 self.assertEqual(len(self._cse(*lines)), len(lines))
+
+
+def _only_kernel(problem: str) -> Path:
+    (ir,) = (REPO / problem).glob("*.ir.json")
+    return ir
+
+
+class LaneSharing(unittest.TestCase):
+    """Attention's lanes compute a block of keys' scores once between them (ptxc/lanes.py)."""
+
+    A01 = "problems/a01_attention"
+
+    def test_a_row_fills_a_warp(self):
+        """a01's Tile is (row block, column block, row, column): numbered with the row axes
+        slowest, the 32 lanes of a warp have one row's scores to share; as it stands, 16."""
+        ir = _only_kernel(self.A01)
+        self.assertIn("trips in blocks of 32", compile_file(ir))
+        self.assertIn("trips in blocks of 16", compile_file(ir, disable=("place",)))
+
+    def test_cell_strides(self):
+        self.assertEqual(cell_strides([2, 3, 4]), [12, 4, 1])
+        self.assertEqual(cell_strides([2, 3, 4], (0, 2, 1)), [12, 1, 3])
+        self.assertEqual(cell_strides([2, 3, 4], (2, 1, 0)), [1, 2, 6])
+
+    def test_slots_fit_static_shared_memory(self):
+        for problem in (self.A01, "tests/problems/y_s_2x2x32x32", "tests/problems/y_s_2x2x64x32"):
+            with self.subTest(problem=problem):
+                ptx = compile_file(_only_kernel(problem))
+                (size,) = re.findall(r"\.shared \.align 16 \.b8 sh_lanes\[(\d+)\];", ptx)
+                self.assertLessEqual(int(size), 48 * 1024)
+
+    def test_off_leaves_no_trace(self):
+        ptx = compile_file(_only_kernel(self.A01), disable=("share",))
+        for word in ("sh_lanes", "bar.warp.sync", "_cold"):
+            self.assertNotIn(word, ptx)
+
+    def test_every_gate_keeps_its_loads(self):
+        """A gate's branch goes to a block that reads one register of every load issued since
+        the branch or label before the gate, so ptxas cannot move those loads past it."""
+        lines = compile_file(_only_kernel(self.A01)).splitlines()
+        blocks: dict[str, str] = {}   # label -> the text of its block
+        label = None
+        for line in lines:
+            if re.fullmatch(r"\$L\d+_\w+:", line):
+                label = line[:-1]
+            elif label is not None:
+                blocks[label] = blocks.get(label, "") + line + "\n"
+        gates, loads = 0, []
+        for line in lines:
+            if re.fullmatch(r"\$L\d+_\w+:", line):
+                loads = []
+            elif re.match(r"\s+ld\.(global|shared)", line):
+                loads.append(re.search(r"%[a-z]+\d+", line)[0])
+            elif m := re.match(r"\s+@%p\d+ bra\s+(\$L\d+_cold);", line):
+                gates += 1
+                self.assertTrue(loads, "a gate with no load to keep")
+                used = set(re.findall(r"%[a-z]+\d+", blocks[m[1]]))
+                self.assertLessEqual(set(loads), used)
+                self.assertIn("st.shared.f32\t[sh_lanes]", blocks[m[1]])
+                self.assertTrue(blocks[m[1]].rstrip("}\n").endswith("ret;"))
+                loads = []
+            elif re.match(r"\s+(@%p\d+ )?bra\s", line):
+                loads = []
+        self.assertGreater(gates, 0)
+
+    def test_gates_only_with_batches_of_f32(self):
+        self.assertNotIn("_cold", compile_file(_only_kernel(self.A01), disable=("batch",)))
+        self.assertNotIn("_cold", compile_file(_only_kernel("tests/problems/c_f64_a01_attention")))
+
+    def test_the_replay_takes_the_exponentials_out_of_every_trip(self):
+        """Online softmax: with the replay each lane takes the two exponentials of its own
+        trip only, per row; without it, of every trip of the block."""
+        ir = _only_kernel("tests/problems/x_a_16")
+        with_replay, without = compile_file(ir), compile_file(ir, disable=("scan",))
+        self.assertIn("replayed", with_replay)
+        self.assertLess(with_replay.count("ex2.approx"), without.count("ex2.approx"))
+
+    def test_same_bits_as_unshared(self):
+        """Sharing regroups no sum: in the simulator the outputs are the same bytes, with the
+        replay, without it, and with loads as ptxas places them."""
+        for problem in ("tests/problems/x_a_16", "tests/problems/y_a_64x64x32x64"):
+            pdir = REPO / problem
+            want = _simulated(pdir, ("share",))
+            for off in ((), ("scan",), ("batch",), ("place",)):
+                with self.subTest(problem=problem, off=off):
+                    got = _simulated(pdir, off)
+                    self.assertEqual(want.keys(), got.keys())
+                    for name in want:
+                        self.assertEqual(want[name].tobytes(), got[name].tobytes())
+
+
+def _simulated(pdir: Path, off: tuple[str, ...]) -> dict[str, np.ndarray]:
+    """The output buffers of a one-kernel problem, run in ptxsim with its checks on."""
+    (k,) = json.loads((pdir / "meta.json").read_text())["kernels"]
+    buffers = {}
+    for a in k["args"]:
+        n = int(np.prod(a["shape"]))
+        if a.get("output"):
+            buffers[a["name"]] = np.zeros(n, np.float32)
+        elif "seed" in a:
+            buffers[a["name"]] = np.random.default_rng(a["seed"]).standard_normal(n).astype(np.float32)
+        else:
+            buffers[a["name"]] = np.asarray(a["data"], np.float32).reshape(-1)
+        assert a["dtype"] == "f32", a
+    run(compile_file(pdir / f"{k['entry']}.ir.json", disable=off), k["grid"][0], k["block"][0], buffers)
+    return {a["name"]: buffers[a["name"]] for a in k["args"] if a.get("output")}
+
+
+class GuardedLoads(unittest.TestCase):
+    ROLL = REPO / "tests/problems/u_p_roll"  # roll(x, 7) - x: the IR loads x[i - 7] and x[i + n - 7], and selects
+
+    def test_a_select_among_loads_reads_the_chosen_element_only(self):
+        ir = _only_kernel(str(self.ROLL.relative_to(REPO)))
+        guarded, plain = compile_file(ir), compile_file(ir, disable=("guard",))
+        self.assertEqual(guarded.count("selp.b32"), 4)  # an index chosen for each of a thread's 4 elements
+        self.assertNotIn("selp.b32", plain)
+        self.assertNotIn("selp.f32", guarded)
+
+    def test_no_read_outside_the_buffer(self):
+        self.assertTrue(run_problem(self.ROLL, compile_file).ok)
+        with self.assertRaisesRegex(SimError, "outside every buffer"):
+            run_problem(self.ROLL, lambda ir: compile_file(ir, disable=("guard",)))
+
+
+class Options(unittest.TestCase):
+    def test_names(self):
+        self.assertEqual(options.parse("share,scan"), ("share", "scan"))
+        self.assertEqual(options.parse("share+scan"), ("share", "scan"))
+        self.assertEqual(options.parse(None), ())
+        self.assertEqual(set(options.parse("all")), set(options.REWRITES))
+        with self.assertRaises(ValueError):
+            options.parse("no_such_rewrite")
+
+    def test_switched_for_one_compile_only(self):
+        before = {name: options.on(name) for name in options.REWRITES}
+        with options.switched(off=("share", "hint")):
+            self.assertFalse(options.on("share"))
+            with options.switched(on=("hint",)):
+                self.assertTrue(options.on("hint"))
+            self.assertFalse(options.on("hint"))
+        self.assertEqual(before, {name: options.on(name) for name in options.REWRITES})
+
+    def test_few_blocks_may_use_every_register(self):
+        """.minnctapersm 1 for a launch of a few blocks, unless its lanes share work."""
+        skinny, a01 = _only_kernel("tests/problems/w_m_skinny"), _only_kernel(LaneSharing.A01)  # 1 block, 4 blocks
+        self.assertIn(".minnctapersm 1", compile_file(skinny))
+        self.assertNotIn(".minnctapersm", compile_file(skinny, disable=("hint",)))
+        self.assertNotIn(".minnctapersm", compile_file(a01))
+        self.assertIn(".minnctapersm 1", compile_file(a01, disable=("share",)))
+        self.assertNotIn(".minnctapersm", compile_file(_only_kernel("problems/m01_matmul_512")))  # 128 blocks
+
+    def test_a_rewrite_that_fails_is_left_out(self):
+        """What the optional rewrites cannot do, the plain lowering does, and says so."""
+        ir = _only_kernel(LaneSharing.A01)
+        plain = compile_file(ir, disable=tuple(options.REWRITES))
+        with mock.patch.object(Lanes, "_lane_slots", side_effect=RuntimeError("no slots today")):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                self.assertEqual(compile_file(ir, strict=False), plain)
+            self.assertIn(f"lowered without {'+'.join(options.REWRITES)}, which failed: RuntimeError: no slots today",
+                          said.getvalue())
+            with self.assertRaises(RuntimeError):
+                compile_file(ir, strict=True)
+        self.assertNotEqual(compile_file(ir), plain)
+
+
+_SIM_HEAD = """.version 8.0
+.target sm_89
+.address_size 64
+
+.shared .align 4 .b8 sh[128];
+
+.visible .entry k(
+\t.param .u64 param_x,
+\t.param .u64 param_y
+)
+{
+\t.reg .b64\t%rd<4>;
+\t.reg .b32\t%r<4>;
+\t.reg .f32\t%f<4>;
+\tld.param.u64\t%rd0, [param_x];
+\tld.param.u64\t%rd1, [param_y];
+\tmov.u32\t%r0, %tid.x;
+\tmul.wide.u32\t%rd2, %r0, 4;
+\tadd.s64\t%rd0, %rd0, %rd2;
+\tadd.s64\t%rd1, %rd1, %rd2;
+\tld.global.f32\t%f0, [%rd0];
+"""
+
+
+class Simulator(unittest.TestCase):
+    """ptxsim runs the PTX of a launch on numpy, and reports what a GPU leaves undefined."""
+
+    def _run(self, body: str, threads: int = 32):
+        x = np.arange(threads, dtype=np.float32)
+        y = np.zeros(threads, np.float32)
+        run(_SIM_HEAD + body + "\tret;\n}\n", 1, threads, {"x": x, "y": y})
+        return x, y
+
+    def test_a_problem_passes(self):
+        result = run_problem(REPO / "tests/problems/x_a_16", compile_file)
+        self.assertTrue(result.ok, result.lines)
+        self.assertEqual(result.threads, 256)
+
+    def test_arithmetic_per_thread(self):
+        x, y = self._run("\tfma.rn.f32\t%f1, %f0, 0f40000000, 0f3F800000;\n\tst.global.f32\t[%rd1], %f1;\n")
+        np.testing.assert_array_equal(y, 2 * x + 1)
+
+    def test_a_neighbours_value_through_shared_memory(self):
+        """Each lane stores its value and, past the barrier, reads the next lane's."""
+        through = ("\tmov.u32\t%r1, sh;\n\tmad.lo.u32\t%r2, %r0, 4, %r1;\n\tst.shared.f32\t[%r2], %f0;\n"
+                   "{barrier}\tadd.u32\t%r3, %r0, 1;\n\tand.b32\t%r3, %r3, 31;\n\tmad.lo.u32\t%r3, %r3, 4, %r1;\n"
+                   "\tld.shared.f32\t%f1, [%r3];\n\tst.global.f32\t[%rd1], %f1;\n")
+        x, y = self._run(through.format(barrier="\tbar.warp.sync\t0xffffffff;\n"))
+        np.testing.assert_array_equal(y, np.roll(x, -1))
+        with self.assertRaisesRegex(SimError, "no barrier between"):
+            self._run(through.format(barrier=""))
+
+    def test_a_read_outside_the_buffer(self):
+        with self.assertRaisesRegex(SimError, "outside every buffer"):
+            self._run("\tld.global.f32\t%f1, [%rd0+4096];\n")
+
+    def test_a_register_read_before_it_is_written(self):
+        with self.assertRaisesRegex(SimError, "read before it is written"):
+            self._run("\tst.global.f32\t[%rd1], %f3;\n")
 
 
 if __name__ == "__main__":

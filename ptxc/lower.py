@@ -14,16 +14,18 @@ from collections import Counter
 
 from emmy.compiler.ir.expr import Literal
 from emmy.compiler.ir.kernel.ir import Smem
-from emmy.compiler.ir.stmt.leaves import Accum, Assign
+from emmy.compiler.ir.stmt.leaves import Accum, Assign, Load, Select
 
 from . import dtypes as dt
+from . import options
 from .cse import eliminate_common_subexpressions
 from .errors import CompileError
 from .facts import Fact
 from .fmath import ONE
 from .index import ZERO, IndexCompiler, Lin
-from .irtree import names_used, string_leaves, walk
+from .irtree import defines, names_used, statements, string_leaves, walk
 from .kernel import Kernel
+from .lanes import Lanes, cell_strides
 from .loops import Loops
 from .ptx import PtxBuilder, address, is_register, register_class, render_module, vector
 from .scope import Scopes
@@ -32,6 +34,12 @@ from .vectorize import vectorize_loads
 
 _STATIC_SMEM_LIMIT = 48 * 1024  # larger shared memory must be the launch's dynamic allocation
 _SMEM_POOL = "sh_pool"
+# The most blocks a launch may have for .minnctapersm 1 (ptx.render_module). A GPU runs up to
+# 100 or 200 blocks one to a multiprocessor, but the hint was only a gain for the launches of a
+# few blocks, which wait on each block's own chain of loads: over the problems of more than
+# 4 us that share no lanes, on an L40S, 0.94x the time with 1 block, 0.91x with 2 to 4, 0.98x
+# with 5 to 16, and 1.00x to 1.03x with 17 to 128.
+_ONE_WAVE = 16
 _GLOBAL_ALIGN = 16  # buffer base alignment; the IR's own v4 accesses rely on at least this
 
 
@@ -50,8 +58,8 @@ class SharedArray:
         return math.prod(self.extents) * self.dtype.nbytes
 
 
-class KernelLowering(Loops, TensorCores):
-    def __init__(self, kernel: Kernel, unroll_scale: float = 1.0) -> None:
+class KernelLowering(Loops, Lanes, TensorCores):
+    def __init__(self, kernel: Kernel, unroll_scale: float = 1.0, lane_slot: int | None = None) -> None:
         self.kernel = kernel
         # The unrolling budgets below are multiplied by this; compile_file lowers it when the
         # PTX would not fit the runner (0: only what the IR asks for or fragments need).
@@ -78,6 +86,18 @@ class KernelLowering(Loops, TensorCores):
         self._copies: dict[str, str] = {}
         self._followed: set[str] = set()
         self._types: dict[str, dt.DType] = {}  # value name -> its dtype (f32 when not listed)
+        # Lane sharing (lanes.py): the statements directly in the Tile, where every lane of a
+        # group is at the same place; name -> the lane group that holds one value of it; and
+        # the shared array it declares, after _plan_shared's.
+        self._tile_top: set[int] = set()
+        self._lane_group: dict[str, int] = {}
+        self._late_shared: list[str] = []
+        # f32 values in a thread's slot (None: as many as there is room for), and how many the
+        # kernel's loops used.
+        self.lane_slot = lane_slot
+        self.lane_need = 0
+        self._cold: list[str] = []  # the labels the gates branch to (lanes._gate)
+        self._held = 0  # values the loads of the shared loop being emitted may hold ahead (lanes.Plan)
         self._frags: dict[str, list[list[str]]] = {}  # fragment array -> registers of each fragment
         # How often each name appears anywhere in the kernel, definitions included.
         self._name_counts = Counter(leaf for node in walk(kernel.body)
@@ -98,12 +118,17 @@ class KernelLowering(Loops, TensorCores):
             self.b.place(self.exit_label)
         self.b.emit("ret")
         self.b.lines = vectorize_loads(eliminate_common_subexpressions(self.b.flat()), self._alignment)
+        if self._cold:
+            self.b.lines = self._cold_blocks(self.b.lines)
         return render_module(
             self.kernel.entry,
             [_param_symbol(name) for name in self.kernel.params],
-            shared_decls,
+            shared_decls + self._late_shared,
             self.b,
             max_threads=self.kernel.block,
+            # Not where lanes share work: those loops budget their registers themselves (lanes.py).
+            one_wave=(options.on("hint") and self.kernel.grid is not None and self.kernel.grid <= _ONE_WAVE
+                      and not self.lane_need),
         )
 
     def _plan_shared(self) -> list[str]:
@@ -149,11 +174,17 @@ class KernelLowering(Loops, TensorCores):
 
     def _stmts(self, body, *, annotate: bool = True) -> None:
         stmts = list(body)
+        guarded = self._guarded_selects(stmts)
         i = 0
         while i < len(stmts):
             stmt, after = stmts[i], stmts[i + 1] if i + 1 < len(stmts) else None
             if annotate:
                 self.b.comment(stmt.pretty()[0].strip())
+            if id(stmt) in guarded:
+                if guarded[id(stmt)] is not None:
+                    self._select_load(stmt, guarded[id(stmt)])
+                i += 1
+                continue
             if self._is_fma_pair(stmt, after):
                 if annotate:
                     self.b.comment(after.pretty()[0].strip())
@@ -210,8 +241,11 @@ class KernelLowering(Loops, TensorCores):
             self.b.emit("bra", self._exit(), guard=derive("pred", "setp.ge.s32", gid, cells))
         self.idx.assume(gid, Fact(0, cells - 1))  # past the guard, or no thread beyond the cells
 
+        self._tile_top = {id(stmt) for stmt in tile.body}
+        raster, order = self._placement(tile, extents, _raster_pair(tile, extents))
+        self._lane_group = self._tile_lane_groups(tile, extents, raster, order)
         with self.scopes.nested():
-            for axis, extent, coord in zip(tile.axes, extents, self._decode_cell(tile, extents, gid)):
+            for axis, extent, coord in zip(tile.axes, extents, self._decode_cell(extents, gid, raster, order)):
                 if coord.reg is not None and coord.const == 0:
                     self.idx.assume(coord.reg, Fact(0, extent - 1))
                 self.scopes.define(axis.name, coord)
@@ -222,15 +256,17 @@ class KernelLowering(Loops, TensorCores):
                 self.scopes.define("warp", Lin(derive("b32", "shr.u32", tid, 5)))
             self._stmts(tile.body)
 
-    def _decode_cell(self, tile, extents: list[int], gid: str) -> list[Lin]:
+    def _decode_cell(self, extents: list[int], gid: str, raster: tuple[int, int, int] | None,
+                     order=None) -> list[Lin]:
         """Every axis coordinate of this thread's cell. The cells are numbered row-major (the
-        last axis fastest), except for a rasterized (m, n) block pair: there consecutive CTAs walk
-        `raster_group` tiles of the grouped axis first, so they reuse operand slabs from L2."""
+        last axis fastest, or `order`'s: lanes._placement), except for a rasterized (m, n)
+        block pair (_raster_pair): there consecutive CTAs walk `raster_group` tiles of the
+        grouped axis first, so they reuse operand slabs from L2."""
         idx = self.idx
-        strides = [math.prod(extents[i + 1:]) for i in range(len(extents))]
+        strides = cell_strides(extents, order)
+        slowest = order[0] if order is not None else 0
         coords: dict[int, Lin] = {}
 
-        raster = _raster_pair(tile, extents)
         if raster is not None:
             grouped, other, group = raster
             lo, hi = sorted((grouped, other))
@@ -252,7 +288,7 @@ class KernelLowering(Loops, TensorCores):
             if i in coords:
                 continue
             coord = self._udiv(Lin(gid), stride)
-            coords[i] = coord if i == 0 else self._urem(coord, extent)  # gid < cells: no wrap
+            coords[i] = coord if i == slowest else self._urem(coord, extent)  # gid < cells: no wrap
         return [coords[i] for i in range(len(extents))]
 
     def _udiv(self, v: Lin, k: int) -> Lin:
@@ -278,6 +314,8 @@ class KernelLowering(Loops, TensorCores):
                    loop.body, loop.seed, loop.unroll)
 
     def visit_Loop(self, loop) -> None:
+        if self._share_loop(loop):  # its repeated work is shared across lanes (lanes.py)
+            return
         self._loop(loop.axis.name, ZERO, Lin(None, loop.axis.extent.as_static()), Lin(None, 1),
                    loop.body, loop.seed, loop.unroll)
 
@@ -368,6 +406,80 @@ class KernelLowering(Loops, TensorCores):
             self.scopes.define(select.name, choice)
         else:
             dt.move(self.b, self._register(select.name, d), choice, d)
+
+    def _guarded_selects(self, stmts: list) -> dict[int, list | None]:
+        """The Selects of `stmts` whose every candidate is loaded for it alone, each with its
+        loads (and each such load with None): _select_load reads the chosen element only.
+
+        The IR loads all candidates and selects after, and a candidate that is not chosen may
+        lie outside its buffer: `roll(x, 7)` reads x[i - 7] and x[i + n - 7], one of them out
+        of range for every i. Emmy's CUDA reads both. Choosing the index first reads only what
+        is used, with one load. Not inside a loop that lanes share: its loads are planned as
+        they stand (lanes.py)."""
+        if not options.on("guard") or self.lane_need:
+            return {}
+        found: dict[int, list | None] = {}
+        loads: dict[str, tuple[int, Load]] = {}
+        for at, stmt in enumerate(stmts):
+            if isinstance(stmt, Load) and len(stmt.names) == 1:
+                loads[stmt.names[0]] = (at, stmt)
+            elif isinstance(stmt, Select) and len(stmt.branches) > 1:
+                picked = [loads.get(branch.value) for branch in stmt.branches]
+                names = {branch.value for branch in stmt.branches}
+                if None in picked or len(names) != len(picked):
+                    continue
+                ours = [load for _, load in picked]
+                buffer = ours[0].input
+                if (any(load.input != buffer for load in ours) or not self._readonly(buffer)
+                        or buffer in self.kernel.constants or not self._read_only_by(names, stmt)):
+                    continue
+                index = set().union(*(names_used(load.index) for load in ours))
+                if any(index & defines(between) for between in stmts[min(at for at, _ in picked):at]):
+                    continue  # an index would be read after it changed
+                found[id(stmt)] = ours
+                found.update((id(load), None) for load in ours)
+        return found
+
+    def _read_only_by(self, names: set[str], select) -> bool:
+        """No statement of the kernel but `select`, and the loads that define them, mentions
+        any of `names`."""
+        for stmt in statements(self.kernel.body):
+            if stmt is select or (isinstance(stmt, Load) and set(stmt.names) <= names):
+                continue
+            if hasattr(stmt, "body"):  # its own bounds and condition; its statements come next
+                parts = [getattr(stmt, field, None) for field in ("cond", "start", "step", "end")]
+                used = set().union(*(names_used(part) for part in parts if part is not None))
+            else:
+                used = names_used(stmt) | {leaf for node in walk(stmt) for leaf in string_leaves(node)}
+            if used & names:
+                return False
+        return True
+
+    def _select_load(self, select, loads: list) -> None:
+        """name = buffer[the index of the first branch whose predicate holds], for a Select among
+        `loads` of one buffer (_guarded_selects)."""
+        buffer = loads[0].input
+        d = self._buffer_dtype(buffer)
+        self._types[select.name] = d
+        choice = self._flat(buffer, loads[-1].index)
+        for branch, load in zip(reversed(select.branches[:-1]), reversed(loads[:-1])):
+            holds = self.idx.pred(branch.select)
+            flat = self._flat(buffer, load.index)
+            if holds is True:
+                choice = flat
+            elif holds is not False:
+                reg = self.b.reg("b32")
+                self.b.emit("selp.b32", reg, self.idx.operand(flat), self.idx.operand(choice), holds)
+                a, b = self.idx.fact(flat), self.idx.fact(choice)
+                if None not in (a.lo, a.hi, b.lo, b.hi):
+                    self.idx.assume(reg, Fact(min(a.lo, b.lo), max(a.hi, b.hi)))
+                choice = Lin(reg)
+        space, addr = self._address(buffer, choice)
+        (value,) = self._load(f"ld.{space}.nc.{d.mem}", addr, 1, d)
+        if self.scopes.find(select.name) is None:
+            self.scopes.define(select.name, value)
+        else:
+            dt.move(self.b, self._register(select.name, d), value, d)
 
     def visit_Accum(self, acc) -> None:
         """acc = op(base, value), where base defaults to the accumulator itself; in the

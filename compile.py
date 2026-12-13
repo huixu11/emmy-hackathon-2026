@@ -3,24 +3,41 @@
 
     python compile.py path/to/kernel.ir.json > out.ptx
     python compile.py --exact-f64 path/to/kernel.ir.json > out.ptx
+    python compile.py --disable share+batch path/to/kernel.ir.json > out.ptx
 
 PTX goes to stdout; diagnostics go to stderr with a nonzero exit code. f64 values are computed
-in f32, as emmy's own CUDA does, unless --exact-f64 (or PTXC_EXACT_F64=1) is given.
+in f32, as emmy's own CUDA does, unless --exact-f64 (or PTXC_EXACT_F64=1) is given. --disable
+and --enable leave out or add optional rewrites by name (ptxc/options.py lists them).
 """
 
 import sys
 
-from ptxc import CompileError, compile_file
+from ptxc import CompileError, compile_file, options
+
+USAGE = "usage: python compile.py [--exact-f64] [--disable a+b] [--enable c] path/to/kernel.ir.json > out.ptx"
 
 
 def main(argv: list[str]) -> int:
-    exact = "--exact-f64" in argv[1:]
-    args = [a for a in argv[1:] if a != "--exact-f64"]
+    args, exact, switches = [], False, {"--disable": None, "--enable": None}
+    rest = iter(argv[1:])
+    for a in rest:
+        flag, eq, text = a.partition("=")
+        if a == "--exact-f64":
+            exact = True
+        elif flag in switches:
+            try:
+                switches[flag] = options.parse(text if eq else next(rest, ""))
+            except ValueError as exc:
+                print(f"compile.py: {exc}", file=sys.stderr)
+                return 2
+        else:
+            args.append(a)
     if len(args) != 1:
-        print("usage: python compile.py [--exact-f64] path/to/kernel.ir.json > out.ptx", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     try:
-        ptx = compile_file(args[0], exact_f64=True if exact else None)
+        ptx = compile_file(args[0], exact_f64=True if exact else None, disable=switches["--disable"],
+                           enable=switches["--enable"])
     except CompileError as exc:
         print(f"compile.py: {args[0]}: {exc}", file=sys.stderr)
         return 1

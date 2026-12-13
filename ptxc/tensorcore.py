@@ -188,10 +188,12 @@ class TensorCores:
         return h
 
     def _clamp(self, v: Lin, last: Lin) -> Lin:
-        """min(v, max(last, 0)): a row past the operand's end reads its last row."""
-        top = self.idx.derive("b32", "max.s32", self.idx.reg(last), 0)
-        out = self.idx.derive("b32", "min.s32", self.idx.reg(v), top)
-        self.idx.assume(out, Fact(0, self.idx.fact(v).hi))
+        """min(v, last): a row past the operand's end reads its last row. `last` is negative
+        in a tile that starts past the end (a launch has whole warps of them; their results are
+        never stored), and the row is still the operand's last one. Emmy's CUDA clamps such a
+        tile to its own first row, max(last, 0), which is outside the buffer."""
+        out = self.idx.derive("b32", "min.s32", self.idx.reg(v), self.idx.reg(last))
+        self.idx.assume(out, Fact(None, self.idx.fact(v).hi))
         return Lin(out)
 
     # ---- fragment stores ---------------------------------------------------------------------

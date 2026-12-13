@@ -29,6 +29,41 @@
 > | fast compiler | milliseconds: a median of 3 to 4 ms per open-problem kernel, 4 ms over all 382, about 2 s at most; a run of `compile.py` is mostly Python starting and importing emmy, 0.3 to 0.4 s |
 > | broad | the 5 categories; f32, f16, bf16, f64, i32, i64 and bool; gather, embedding, conv1d and the data-movement ops; `cp.async` copies; tensor cores (`mma.sync`, `ldmatrix`) |
 >
+> **After the hackathon (December 2026).** The organizers'
+> [write-up](https://kernelspace.substack.com/p/can-you-beat-nvcc-with-a-rust-ptx) names the two
+> winning compilers and what made them fast: work shared across the lanes of a warp, and
+> attention re-tiled. ptxc now does both (`ptxc/lanes.py`): in a block of keys each lane
+> computes the scores of one key and passes them on through shared memory, and the Tile's
+> cells are numbered so that a row fills a warp. Unlike the winner's version it keeps every
+> output bit as it was, which the new simulator checks.
+>
+> | on an NVIDIA L40S, time / reference | the submission | now |
+> |---|---|---|
+> | the 32 f32 attention problems | 0.55x | **0.20x** |
+> | the 147 f32 problems with a reference | 0.86x | **0.68x** |
+> | all 336 with a reference | 0.86x | **0.66x** |
+> | `a01_attention` | 41.5 us | **6.0 us** |
+> | `w_a_512x64` | 199.5 us | **22.7 us** |
+> | `w_m_skinny` | 36.7 us | **14.5 us** |
+>
+> All 347 problems pass. Also new:
+>
+> * `ptxsim/`, a PTX simulator that runs every kernel without a GPU and reports races, reads
+>   outside a buffer and registers read before written. It found two reads outside a buffer
+>   that the GPU never showed (f16 fragments past an operand's last row; the candidate a
+>   `roll` loads and does not select), both fixed. All 382 kernels pass in it.
+> * `tools/gpu_runner.py`, which runs and times the problems on a GPU rented from Modal, now
+>   the hackathon's runner is gone, and races several compilers on one GPU.
+> * `.minnctapersm 1` for launches of at most 16 blocks that share no lanes, which lets ptxas
+>   use more registers and keep more loads under way.
+> * `compile.py --disable name` to switch each rewrite off, and a fallback: a rewrite that
+>   fails on a kernel is left out instead of failing the kernel.
+>
+> How ptxc now compares with the winners has not been measured: see DESIGN.md,
+> [After the hackathon](DESIGN.md#after-the-hackathon-an-l40s). Everything below this
+> paragraph, and the tables of TIMINGS.md but the last section, is the hackathon's state on
+> the organizers' RTX 5090.
+>
 > **Run it**
 >
 > ```bash
@@ -41,6 +76,16 @@
 > python tools/run_problems.py --dir tests/problems   # 332 more, all categories and dtypes: 332/332
 > python tools/run_packed.py                 # 23 bf16 / bool problems (packed, see below): 23/23
 > python tools/run_problems.py --iters 100   # median of 100 launches, as DESIGN.md reports
+> ```
+>
+> The four `run_` lines need the hackathon's GPU runner, which is gone. Without it:
+>
+> ```bash
+> python tools/simulate.py                   # no GPU: the 15 open problems in the simulator
+> python tools/simulate.py --dir tests/problems --jobs 4
+> pip install modal nvidia-cuda-nvcc-cu12 && modal token new    # a GPU from Modal (an L40S)
+> modal run tools/gpu_runner.py --iters 100                      # the 15 open problems, timed
+> modal run tools/gpu_runner.py --dir tests/problems --compiler compile.py,tools/reference.py --rounds 2 --iters 100
 > ```
 >
 > The offline tests also assemble every module with `ptxas` when it is on `PATH` or named by
@@ -98,6 +143,8 @@
 > | `tests/problems_packed/` | bf16 and bool problems, the open problems in bf16 among them: the runner cannot allocate those buffers, so `tools/run_packed.py` passes them as int32 words |
 > | `examples/compiled/` | seven kernels' IR next to our PTX, with notes on what to look for |
 > | `tools/pow_sweep.py` | `pow` on 27 exponents and the special values, against C's `pow` |
+> | `ptxsim/`, `tools/simulate.py` | a PTX simulator: every problem without a GPU, with checks for what a GPU leaves undefined |
+> | `tools/gpu_runner.py`, `tools/reference.py` | the problems on a GPU rented from Modal; several compilers raced in one container; Emmy's CUDA through NVRTC as the yardstick |
 >
 > [DESIGN.md](DESIGN.md) explains how each IR statement becomes PTX, and why; [TIMINGS.md](TIMINGS.md)
 > has every problem's time against the reference.

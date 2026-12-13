@@ -123,23 +123,32 @@ class Loops:
             return max(0, -(-(end.const - s) // step.const))
         return trips(first.hi), trips(first.lo)
 
-    def _copy(self, var: str, value: Lin, body, annotate: bool, hoist: Mark | None = None) -> None:
+    def _copy(self, var: str, value: Lin, body, annotate: bool, hoist: Mark | None = None,
+              stmts=None, before=None, after=None) -> None:
         """One copy of a loop body with `var` bound to `value`. Index arithmetic that does not
         depend on the copy moves to `hoist` (by default, the start of this copy) and is shared
         with the copies that follow. An accumulator that merged copies follow gets its trip's
-        value in a fresh register (_accumulator), moved back at the end of the trip."""
+        value in a fresh register (_accumulator), moved back at the end of the trip. `stmts`
+        are the statements of the body to emit when not all of them (lanes.py), after
+        `before()` has defined the names they read from the others; `after()` runs while the
+        names they define are still in scope."""
         merged = self._merged.get(id(body), {})
         saved = self._copies, self._followed
         with self.scopes.nested(hoist=hoist or self.b.mark()):
             self.scopes.define(var, value)
+            if before is not None:
+                before()
             carried = {name: self.scopes.lookup(name) for name in dict.fromkeys(merged.values())}
             self._copies, self._followed = {**saved[0], **merged}, saved[1] | set(carried)
             try:
-                self._stmts(body, annotate=annotate)
+                self._stmts(body if stmts is None else stmts, annotate=annotate)
             finally:
                 self._copies, self._followed = saved
+            if after is not None:
+                after()
             for name, reg in carried.items():
-                self.b.emit("mov.f32", reg, self.scopes.lookup(name))
+                if self.scopes.lookup(name) != reg:  # folded by this copy's statements
+                    self.b.emit("mov.f32", reg, self.scopes.lookup(name))
 
     def _unrolled(self, var: str, start: Lin, step: int, n: int, body) -> None:
         for k in range(n):
@@ -211,23 +220,28 @@ class Loops:
             return None
         return start.const + (n - 1) * step.const
 
+    def _input(self, load) -> bool:
+        """A load from a read-only input."""
+        return load.input not in self.shared and not self.kernel.buffers[load.input].is_output
+
     def _streamed(self, load, var: str) -> bool:
         """A load from a read-only input whose address changes with `var`."""
-        if load.input in self.shared or self.kernel.buffers[load.input].is_output:
-            return False
-        return any(var in names_used(e) for e in load.index)
+        return self._input(load) and any(var in names_used(e) for e in load.index)
 
-    def _prefetch_loads(self, var: str, value: Lin, body, fixed: dict | None = None) -> dict[tuple, list[str]]:
+    def _prefetch_loads(self, var: str, value: Lin, body, fixed: dict | None = None,
+                        every: bool = False) -> dict[tuple, list[str]]:
         """Load every streamed site of `body` with `var` bound to `value`: site -> registers.
         A site is a Load statement in one unrolled copy, keyed like _trips. With `fixed`, the
-        f64 sites that read the same address on every trip go there, loaded this once."""
+        f64 sites that read the same address on every trip go there, loaded this once. With
+        `every`, the other loads from read-only inputs are sites too."""
         sites: dict[tuple, list[str]] = {}
         with self.scopes.nested(hoist=self.b.mark()):
             self.scopes.define(var, value)
-            self._prefetch_walk(body, var, sites, {}, fixed)
+            self._prefetch_walk(body, var, sites, {}, fixed, every)
         return sites
 
-    def _prefetch_walk(self, body, var: str, sites: dict, loaded: dict, fixed: dict | None = None) -> None:
+    def _prefetch_walk(self, body, var: str, sites: dict, loaded: dict, fixed: dict | None = None,
+                       every: bool = False) -> None:
         for stmt in body:
             if isinstance(stmt, Loop):  # unrolled in the body too (_prefetch_plan)
                 for k in range(stmt.axis.extent.as_static()):
@@ -235,10 +249,11 @@ class Loops:
                     try:
                         with self.scopes.nested(hoist=self.b.mark()):
                             self.scopes.define(stmt.axis.name, Lin(None, k))
-                            self._prefetch_walk(stmt.body, var, sites, loaded, fixed)
+                            self._prefetch_walk(stmt.body, var, sites, loaded, fixed, every)
                     finally:
                         self._trips.pop()
-            elif isinstance(stmt, Load) and (self._streamed(stmt, var) or self._read_once(stmt, var, fixed)):
+            elif isinstance(stmt, Load) and (self._streamed(stmt, var) or self._read_once(stmt, var, fixed)
+                                             or every and self._input(stmt)):
                 names = sorted({n for e in stmt.index for n in names_used(e)})
                 if not all(self.scopes.find(n) is not None for n in names):
                     continue  # an index the body computes itself: loaded there as usual
@@ -255,7 +270,7 @@ class Loops:
                         regs += self._load(f"ld.global.nc{dt.vec_suffix(width)}.{d.mem}", addr, width, d)
                         pos += width
                     loaded[same] = (regs, d)
-                (sites if self._streamed(stmt, var) else fixed)[id(stmt), tuple(self._trips)] = loaded[same]
+                (sites if every or self._streamed(stmt, var) else fixed)[id(stmt), tuple(self._trips)] = loaded[same]
 
     def _read_once(self, load, var: str, fixed: dict | None) -> bool:
         """An f64 read held in f32 whose address is the same on every trip of the loop over var

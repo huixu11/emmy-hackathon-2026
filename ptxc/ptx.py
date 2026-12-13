@@ -123,10 +123,12 @@ class PtxBuilder:
 
 
 def render_module(entry: str, params: list[str], shared: list[str], body: PtxBuilder,
-                  max_threads: int | None = None) -> str:
+                  max_threads: int | None = None, one_wave: bool = False) -> str:
     """Assemble one .entry and its module-scope shared arrays into a complete PTX file.
     `max_threads`, the launch's block size when known, becomes .maxntid (what CUDA's
-    __launch_bounds__ says), so ptxas can budget registers for exactly that block."""
+    __launch_bounds__ says), so ptxas can budget registers for exactly that block. `one_wave`
+    says no two blocks of the launch share a multiprocessor: .minnctapersm 1 then lets ptxas
+    use every register, which otherwise it holds back so that several blocks fit."""
     lines = [f".version {PTX_VERSION}", f".target {PTX_TARGET}", ".address_size 64", ""]
     if shared:
         lines += shared + [""]
@@ -135,6 +137,8 @@ def render_module(entry: str, params: list[str], shared: list[str], body: PtxBui
     lines.append(")")
     if max_threads is not None:
         lines.append(f".maxntid {max_threads}, 1, 1")
+    if one_wave:
+        lines.append(".minnctapersm 1")
     lines.append("{")
     lines += body.reg_declarations()
     lines.append("")
