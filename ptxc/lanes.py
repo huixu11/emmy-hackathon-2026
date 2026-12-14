@@ -68,8 +68,9 @@ _MAX_BYTES = 48 * 1024  # of static shared memory, all a block may declare
 _REGISTER = re.compile(r"%[a-z]+\d+")
 _LANES = "__lanes"      # the name, among the shared arrays, of the slots
 _ROOM = 136             # registers for a shared loop's accumulators and the values its loads hold ahead
-_MAX_UNROLLED = 16      # blocks of a shared loop at most that are emitted one after the other (_blocks_unrolled)
+_MAX_UNROLLED = 64      # blocks of a shared loop at most that are emitted one after the other (_blocks_unrolled)
 _SPARE = 32             # registers a block needs besides what the loop holds throughout (_blocks_unrolled)
+_UNROLLED_SIZE = 16000  # statements at most in all the unrolled blocks of a loop: about 1 MB of PTX
 _ROW_BYTES = 64         # of a row-stored operand that one lane reads, when lanes share a trip (_split)
 _MAX_SPLIT_SLOTS = 8    # values of a trip's shared part at most, for lanes to share the trip (_split)
 _MIN_SPLIT_TRIPS = 4    # trips of a block at least, when lanes share a trip (_split)
@@ -145,7 +146,7 @@ def padded_strides(extents: list[int], order, count: int, lanes: int) -> tuple[l
     of two, where a row is the cells of the `count` fastest axes of `order`, `fast`. The
     strides of those axes are within the row, and the others' count whole rows of lanes."""
     order = list(order) if order is not None else list(range(len(extents)))
-    fast, slow = order[-count:], order[:-count]
+    fast, slow = (order[-count:], order[:-count]) if count else ([], order)
     strides, step = [0] * len(extents), 1
     for i in reversed(fast):
         strides[i] = step
@@ -330,7 +331,12 @@ class Lanes:
                     rest = 1 << (row - most - 1).bit_length()
                     two = [(0, most, 0, most), (rows * most, rest, most, row - most)]
                     for parts in (one, two):
-                        if any(block % part[1] or part[0] % 32 or part[1] < _MIN_PART for part in parts) \
+                        # (a part of 4 lanes pays only where the parts take turns through
+                        # the launch, lower.visit_Tile: x_a_cross 27.5 -> 20.1 us, and 26.5
+                        # with all the 4-lane parts in one block)
+                        turns = options.on("mix") and rows % math.lcm(*(32 // math.gcd(32, part[1]) for part in parts)) == 0
+                        least = _MIN_LANES if turns else _MIN_PART
+                        if any(block % part[1] or part[0] % 32 or part[1] < least for part in parts) \
                                 or rows * sum(part[1] for part in parts) > launched:
                             continue
                         now = shared(None, order, (count, parts))
@@ -606,7 +612,6 @@ class Lanes:
             own.append(s)
         if not alpha or not beta:
             return None
-
         special = set(folds) | set(tops) | set(diffs) | set(alpha) | set(beta)
         sums = {s.name for s in scan.final if isinstance(s, Accum)}
         # (a fold counts as reading its own accumulator, which is not a use here)
@@ -676,14 +681,16 @@ class Lanes:
         # no trip of its own holds the last trip's score again, which changes no max. Where
         # the lanes keep parts of a sum, such a lane's score is -inf instead: a weight of 0.
         S = plan.split
+        leads = None  # where lanes share a trip: the first of them
+        if S > 1:
+            low, leads = b.reg("b32"), b.reg("pred")
+            b.emit("and.b32", low, lane, S - 1)
+            b.emit("setp.eq.s32", leads, low, 0)
         if merge.parts and (keys < plan.lanes // S or S > 1):
             # (and so is the score of all but the first of the lanes that share a trip)
             has = b.reg("pred")
             b.emit("setp.lt.s32", has, lane, keys * S)
             if S > 1:
-                low, leads = b.reg("b32"), b.reg("pred")
-                b.emit("and.b32", low, lane, S - 1)
-                b.emit("setp.eq.s32", leads, low, 0)
                 b.emit("and.pred", has, has, leads)
             values = list(values)
             for k in sorted({at[fold.value] for fold in folds.values()}):
@@ -713,10 +720,24 @@ class Lanes:
                 self._types[name] = dt.dtype(folds[fold].dtype)
                 self.scopes.define(name, tops[held[fold]])
 
+        # A trip's weights go in the slot of the trip's number in the group, not of the lane:
+        # the trips' weights then lie side by side, and where a slot is no wider than they are
+        # (_share_loop) one vector load reads several trips' (128 scalar loads of a kernel
+        # with one row a thread became 32, which was the 3% to 11% such kernels were behind).
+        wide = _width(len(merge.slots)) if merge.slots else 0
+        tight = options.on("tight") and wide and merge.base == 0 and not scan.first
+        there = own
+        if tight and S > 1:
+            place = self.idx.derive("b32", "shr.u32", lane, S.bit_length() - 1)
+            there = self.idx.add(group, self.idx.mul(Lin(place), Lin(None, self._slot())))
+        run_of = 4 // wide if tight and wide < 4 and self._slot() == wide else 1  # trips a vector load reads
+        vectors: dict[int, list] = {}
+
         def store() -> None:
             if merge.slots:
-                self._to_slot(own, merge.base,
-                              [self._in_register(names[0], self._type(names[0])) for names in merge.slots])
+                self._to_slot(there, merge.base,
+                              [self._in_register(names[0], self._type(names[0])) for names in merge.slots],
+                              guard=leads if tight and S > 1 else None)
         self._copy(var, trip, body, annotate=False, stmts=merge.own + merge.scale + merge.mine, before=given,
                    after=store)
         for reg, top in tops.items():
@@ -724,8 +745,17 @@ class Lanes:
         b.emit("bar.warp.sync", "0xffffffff")  # every lane's weights are in its slot
 
         # What is left of each trip in turn: one fma a sum.
+        def weights(j: int) -> list:
+            if not merge.slots:
+                return []
+            if run_of > 1:
+                if j // run_of not in vectors:
+                    vectors[j // run_of] = self._from_slot(group, j - j % run_of, merge.base, 4)
+                return vectors[j // run_of][j % run_of * wide:][:wide]
+            return self._from_slot(group, j if tight else j * S, merge.base, len(merge.slots))
+
         def load(j: int) -> tuple:
-            return (self._from_slot(group, j * S, merge.base, len(merge.slots)) if merge.slots else [],
+            return (weights(j),
                     self._from_slot(group, j * S, 0, len(plan.slots), scan.first) if scan.first else None,
                     self._trip_loads(var, start, j, merge.trip))
 
@@ -765,11 +795,14 @@ class Lanes:
         self.idx.assume(first, Fact(0, self.kernel.block - G, G))
         own = self.idx.mul(Lin(tid), Lin(None, self._slot()))
         group = self.idx.mul(Lin(first), Lin(None, self._slot()))
+        least = 4  # a slot is a vector at least, unless the lanes' values are to lie side by side
         if plan.merge is not None:
             used = plan.merge.base + len(plan.merge.slots)
+            if options.on("tight") and plan.merge.base == 0 and not plan.scan.first and plan.merge.slots:
+                least = 1
         else:
             used = plan.scan.base + _width(len(plan.scan.slots)) if plan.scan else len(plan.slots)
-        self.lane_need = max(self.lane_need, 4, _width(used))
+        self.lane_need = max(self.lane_need, least, _width(used))
         K = G // plan.split  # the trips of a block
         self.b.comment(f"{var}: {plan.trips} trips in blocks of {K}; " + (
             "each lane computes one trip's shared part" if plan.split == 1
@@ -780,6 +813,9 @@ class Lanes:
         self._held = plan.held
         try:
             if full > 1 and self._blocks_unrolled(plan, body, var, full):
+                # What the shared part loads alike in every block is loaded by the first: the
+                # blocks follow one another, so its registers still hold it (_shared_part).
+                self._kept = {} if options.on("keep") else None
                 for k in range(full):
                     with self.scopes.nested(hoist=self.b.mark()):
                         self._shared_block(plan, body, var, Lin(None, k * K), K, lane, own, group, plan.trips - 1)
@@ -807,6 +843,7 @@ class Lanes:
                     self._shared_block(plan, body, var, Lin(None, full * K), left, lane, own, group, plan.trips - 1)
         finally:
             self._in_loop, self._unroll_room, self._held = saved
+            self._kept = None
         if plan.merge is not None and plan.merge.parts:
             # Each lane has a part of these sums: all of a group's parts make the sum.
             self.b.comment(f"{var}: the lanes' parts of {', '.join(plan.merge.parts)} added up")
@@ -839,6 +876,13 @@ class Lanes:
         (.minnctapersm 1), and when the values the shared part reads alike on every trip, and
         the loop's accumulators, leave registers over."""
         if not options.on("unroll") or self._ahead() or blocks > _MAX_UNROLLED:
+            return False
+        # (and while the module stays small: 64 blocks of y_s_1x1x256x64 are 0.9 MB of PTX,
+        # a second to compile, and 0.70x the time of the loop)
+        trips = plan.lanes // plan.split
+        size = sum(_weight(s) for s in plan.shared) // plan.split \
+            + trips * sum(_weight(s) for s in (plan.merge.trip if plan.merge else plan.rest))
+        if blocks * size > _UNROLLED_SIZE * self.unroll_scale:
             return False
         kept = sum(inner.axis.extent.as_static() * sum(len(s.names) for s in inner.body
                                                        if isinstance(s, Load) and var not in names_used(s.index))
@@ -1130,7 +1174,7 @@ class Lanes:
 
         def load(chunk: range) -> dict:
             sites: dict = {}
-            loaded: dict = {}
+            loaded: dict = dict(self._kept or {})
             for loop in loops:
                 for k in chunk:
                     self._trips.append((loop.axis.name, k))
@@ -1140,6 +1184,8 @@ class Lanes:
                             self._prefetch_walk(loop.body, var, sites, loaded, None, every=True)
                     finally:
                         self._trips.pop()
+            if self._kept is not None:  # the loads whose address has nothing of this trip
+                self._kept.update({same: got for same, got in loaded.items() if all(name != var for name, _ in same[2])})
             return sites
 
         def run(chunk: range, sites: dict) -> None:
@@ -1209,13 +1255,13 @@ class Lanes:
                 for name in names:
                     self.scopes.define(name, reg)
 
-    def _to_slot(self, own: Lin, base: int, values: list[str]) -> None:
+    def _to_slot(self, own: Lin, base: int, values: list[str], guard: str | None = None) -> None:
         """Store values in this lane's slot from f32 `base` on, in whole vectors."""
         values = values + [values[-1]] * (_width(len(values)) - len(values))
         for at in range(0, len(values), 4):
             chunk = values[at:at + 4]
             _, addr = self._address(_LANES, Lin(own.reg, own.const + base + at))
-            self.b.emit(f"st.shared{dt.vec_suffix(len(chunk))}.f32", addr, vector(chunk))
+            self.b.emit(f"st.shared{dt.vec_suffix(len(chunk))}.f32", addr, vector(chunk), guard=guard)
 
     def _from_slot(self, group: Lin, j: int, base: int, n: int, wanted=None) -> list:
         """The n values lane j of the group stored from f32 `base` on, each in a register; with

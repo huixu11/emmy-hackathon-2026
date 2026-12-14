@@ -358,9 +358,9 @@ class LaneSharing(unittest.TestCase):
         else is on. x_a_16 has threads without a cell, v_a_32x64 its rows in two parts,
         w_a_sdpa its keys stored by rows."""
         exact = ("block", "split")
-        for problem, others in (("tests/problems/x_a_16", ("scan", "batch", "place", "hint", "unroll", "pad")),
+        for problem, others in (("tests/problems/x_a_16", ("scan", "batch", "place", "hint", "unroll", "pad", "oneexp")),
                                 ("tests/problems/y_a_64x64x32x64", ("scan", "hint")),
-                                ("tests/problems/v_a_32x64", ()), ("tests/problems/w_a_sdpa", ())):
+                                ("tests/problems/v_a_32x64", ("mix",)), ("tests/problems/w_a_sdpa", ())):
             pdir = REPO / problem
             want = _simulated(pdir, ("share",))
             for off in [exact] + [exact + (other,) for other in others]:
@@ -414,8 +414,28 @@ class LaneSharing(unittest.TestCase):
         parts = compile_file(ir)
         self.assertEqual(re.findall(r"trips in blocks of (\d+)", parts), ["16", "8"])
         self.assertNotIn("sh_lanes", compile_file(ir, disable=("pad",)))
-        self.assertNotIn("sh_lanes", compile_file(_only_kernel("tests/problems/x_a_cross")))
         self.assertTrue(run_problem(pdir, compile_file).ok)
+        _same_bits(self, "tests/problems/v_a_32x64", ("mix",))  # which thread has which part changes no value
+        # Rows of 11 cells as 8 + 3: a part of 4 lanes, which pays only when the parts take turns.
+        cross = _only_kernel("tests/problems/x_a_cross")
+        self.assertEqual(re.findall(r"trips in blocks of (\d+)", compile_file(cross)), ["4", "4"])
+        self.assertNotIn("sh_lanes", compile_file(cross, disable=("mix",)))
+        self.assertTrue(run_problem(REPO / "tests/problems/x_a_cross", compile_file).ok)
+
+    def test_weights_side_by_side(self):
+        """With one row a thread, a lane's slot is one weight wide, so four keys' weights are one
+        vector load; and what every unrolled block loads alike is loaded once. Neither changes
+        a value."""
+        problem = "tests/problems/y_a_48x32x48x32"
+        ir = _only_kernel(problem)
+        self.assertIn("ld.shared.v4.f32", compile_file(ir))
+        self.assertNotIn("ld.shared.v4.f32", compile_file(ir, disable=("tight",)))
+        self.assertLess(compile_file(ir).count("ld.global"), compile_file(ir, disable=("keep",)).count("ld.global"))
+        _same_bits(self, problem, ("tight",))
+        _same_bits(self, problem, ("keep",))
+        # Where lanes share a key, the first of them stores the weight, in the key's place.
+        self.assertRegex(compile_file(_only_kernel("tests/problems/y_s_1x4x128x64")), r"@%p\d+ st\.shared\.f32")
+        _same_bits(self, "tests/problems/y_s_4x2x32x64", ("tight",))
 
     def test_blocks_unrolled_when_the_registers_allow(self):
         """With the hint a shared loop's blocks follow one another, unless what the loop holds
@@ -424,6 +444,65 @@ class LaneSharing(unittest.TestCase):
         self.assertNotRegex(compile_file(hidden), r"\$L\d+_block:")
         self.assertRegex(compile_file(hidden, disable=("unroll",)), r"\$L\d+_block:")
         self.assertRegex(compile_file(_only_kernel(self.A01)), r"\$L\d+_block:")
+
+
+class Regrouped(unittest.TestCase):
+    """Rewrites outside attention: who folds which element, and how partials meet."""
+
+    def test_a_long_sum_is_dealt_in_vectors(self):
+        """128 threads sum 65536 elements: each takes runs of 4 neighbours, a vector load, into
+        4 partials. A sum of 4096 (32 trips) is left as the IR has it."""
+        pdir = REPO / "problems/r02_big_sum"
+        ir = _only_kernel("problems/r02_big_sum")
+        dealt, plain = compile_file(ir), compile_file(ir, disable=("deal",))
+        self.assertIn("ld.global.nc.v4.f32", dealt)
+        self.assertNotIn("ld.global.nc.v4.f32", plain)
+        self.assertNotEqual(dealt, compile_file(ir, disable=("chains",)))
+        self.assertNotIn("ld.global.nc.v4.f32", compile_file(_only_kernel("problems/hidden/h_r1_sum_4096")))
+        for off in ((), ("chains",), ("deal",)):
+            self.assertTrue(run_problem(pdir, lambda ir, off=off: compile_file(ir, disable=off)).ok, off)
+
+    def test_a_small_tree_is_folded_in_registers(self):
+        """4 partials: every thread reads them and folds them as the tree pairs them, with one
+        barrier where there were three, and the same bits. 3 states of 16 partials keep the tree."""
+        ir = _only_kernel("problems/f03_l2norm")
+        folded, tree = compile_file(ir), compile_file(ir, disable=("tree",))
+        self.assertIn("folded in registers", folded)
+        self.assertEqual((folded.count("bar.sync"), tree.count("bar.sync")), (1, 3))
+        for problem in ("problems/f03_l2norm", "problems/r04_row_sum", "problems/f02_row_softmax"):
+            _same_bits(self, problem, ("tree",))
+        self.assertIn("tree stride", compile_file(_only_kernel("tests/problems/t_s_f16_mask_1x2x64x64")))
+
+    def test_one_exponential_of_two(self):
+        """Online softmax's exp(m - g) and exp(s - g), g = max(m, s): one of them is exp(0).
+        One exp is taken, in the loop and where two partial states merge, with the same bits."""
+        ir = _only_kernel("problems/f02_row_softmax")
+        self.assertLess(compile_file(ir).count("ex2.approx"), compile_file(ir, disable=("oneexp",)).count("ex2.approx"))
+        for problem in ("problems/f02_row_softmax", "tests/problems/v_a_256x16", "tests/problems/u_f_masked_softmax"):
+            _same_bits(self, problem, ("oneexp",))
+
+    def test_idle_threads_join_the_cells(self):
+        """64 cells in a block of 256 threads: each cell gets 4 lanes, which take the trips of
+        its sums in turn and add up; one of them stores."""
+        pdir = REPO / "tests/problems/w_m_skinny"
+        ir = _only_kernel("tests/problems/w_m_skinny")
+        spread = compile_file(ir)
+        self.assertIn("the sums of the cell's 4 lanes added up", spread)
+        self.assertRegex(spread, r"@%p\d+ st\.global")
+        self.assertNotIn("shfl.sync", compile_file(ir, disable=("spread",)))
+        self.assertTrue(run_problem(pdir, compile_file).ok)
+        self.assertNotIn("lanes added up", compile_file(_only_kernel("problems/m02_matmul_rect")))  # no thread to spare
+
+    def test_two_patches_a_thread_in_a_tiled_matmul(self):
+        """Half the block's threads compute two patches each and share what both read; the
+        other half only fill the tiles. Every sum keeps its order: the same bits."""
+        ir = _only_kernel("problems/hidden/h_m1_matmul_256")
+        jammed, plain = compile_file(ir), compile_file(ir, disable=("jam",))
+        self.assertEqual(jammed.count("fma.rn.f32"), 2 * plain.count("fma.rn.f32"))
+        self.assertLess(jammed.count("ld.shared"), 2 * plain.count("ld.shared"))
+        _same_bits(self, "problems/hidden/h_m1_matmul_256", ("jam",))
+        self.assertEqual(compile_file(_only_kernel("problems/m02_matmul_rect")),
+                         compile_file(_only_kernel("problems/m02_matmul_rect"), disable=("jam",)))  # no shared tiles
 
 
 def _simulated(pdir: Path, off: tuple[str, ...]) -> dict[str, np.ndarray]:
@@ -439,8 +518,18 @@ def _simulated(pdir: Path, off: tuple[str, ...]) -> dict[str, np.ndarray]:
         else:
             buffers[a["name"]] = np.asarray(a["data"], np.float32).reshape(-1)
         assert a["dtype"] == "f32", a
-    run(compile_file(pdir / f"{k['entry']}.ir.json", disable=off), k["grid"][0], k["block"][0], buffers)
+    run(compile_file(pdir / f"{k['entry']}.ir.json", disable=off), k["grid"][0], k["block"][0], buffers,
+        k.get("smem_bytes", 0))
     return {a["name"]: buffers[a["name"]] for a in k["args"] if a.get("output")}
+
+
+def _same_bits(case: unittest.TestCase, problem: str, off: tuple[str, ...], base: tuple[str, ...] = ()) -> None:
+    """The problem's outputs in the simulator are the same bytes with the rewrites `off` switched off."""
+    pdir = REPO / problem
+    want, got = _simulated(pdir, base), _simulated(pdir, base + off)
+    case.assertEqual(want.keys(), got.keys())
+    for name in want:
+        case.assertEqual(want[name].tobytes(), got[name].tobytes(), f"{problem}: {name} with {off} off")
 
 
 class GuardedLoads(unittest.TestCase):

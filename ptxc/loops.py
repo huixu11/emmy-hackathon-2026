@@ -24,10 +24,11 @@ from emmy.compiler.ir.stmt.blocks import Cond, Loop, StridedLoop
 from emmy.compiler.ir.stmt.leaves import Accum, Assign, Let, Load, Select, Write
 
 from . import dtypes as dt
+from . import options
 from .errors import CompileError
 from .facts import Fact
 from .index import Lin
-from .irtree import names_defined, names_used, statements, straight_line, walk
+from .irtree import names_defined, names_used, statements, straight_line, string_leaves, walk
 from .ptx import Mark
 from .tensorcore import FRAGMENT_FIELDS
 
@@ -43,6 +44,42 @@ _FULL_UNROLL_TRIPS = 64         # most trips unrolled completely without the IR 
 _PARTIAL_UNROLL_BUDGET = 128    # one iteration of a partially unrolled loop
 _OUTER_UNROLL_BUDGET = 16384    # a short top-level loop with inner loops, unrolled whole
 _READ_ONCE = 64                 # f64 values a prefetching loop loads once for all its trips
+_DEAL = 4                       # consecutive elements a trip of a dealt loop takes: one vector (_deal)
+_MIN_DEAL_TRIPS = 64            # trips at least for a loop to be dealt: shorter ones are not the kernel's time
+_MAX_SPREAD = 4                 # lanes a cell gets at most when the launch has threads to spare (_spread_lanes)
+_MIN_SPREAD_TRIPS = 256         # trips of the longest loop at least, for the cells to be spread
+_SHORT_UNROLL = 4               # trips an iteration at most, of a loop that a cell's lanes share or that is dealt
+
+
+def _combined(name: str, op: str, after, threads: int) -> bool:
+    """Whether the accumulator `name`, one partial on each of `threads` cooperating threads,
+    is next combined over all of them by `op`, in the statements `after` its loop: by a
+    WarpShuffle over the warp, then, for more than a warp, through a shared array into a
+    TreeHalve over the warps; nothing else reads it before that (Loops._deal)."""
+    def by(stmt) -> bool:
+        return any(isinstance(c, Assign) and c.name == name and c.op.name == op and name in c.args
+                   for c in stmt.combine_states)
+
+    shuffled = False
+    for stmt in after:
+        mentions = name in {leaf for node in walk(stmt) for leaf in string_leaves(node)}
+        if not mentions:
+            continue
+        kind = type(stmt).__name__
+        if not shuffled:
+            if kind != "WarpShuffle" or name not in stmt.state or not by(stmt) or stmt.length != min(threads, 32):
+                return False
+            shuffled = True
+            if threads <= 32:
+                return True
+        elif kind == "Cond":  # the warp's partial goes to shared memory, one lane storing it
+            if not all(isinstance(s, Write) and s.values == (name,) and not s.atomic for s in stmt.body) or stmt.else_body:
+                return False
+        elif kind == "TreeHalve":
+            return name in stmt.state and by(stmt) and stmt.length * 32 == threads and stmt.inner is None
+        else:
+            return False
+    return False
 
 
 class Loops:
@@ -71,7 +108,9 @@ class Loops:
             self._unrolled(var, start, step.const, trips[0], body)
             return
         has_loop = any(isinstance(node, (Loop, StridedLoop)) for node in walk(body))
-        size = sum(1 for _ in straight_line(body))
+        size = sum(1 for _ in straight_line(body)) * self._dealt.get(id(body), 1)
+        if id(body) in self._jammed:
+            size //= 2
         if trips is not None and trips[0] == trips[1]:
             n = trips[0]
             if self._unrolls(n, size, has_loop, unroll):
@@ -95,8 +134,15 @@ class Loops:
             # loads across trips. So those are unrolled here, as NVVM does, and vectorize.py
             # turns a column walk into .v4 loads.
             ours = start.reg is not None or self._reads_shared(body) or not self._in_loop
+            # (A loop that a cell's lanes share takes 4 trips an iteration: 11.0 us for
+            # w_m_skinny, against 13.3 with 8 or with 2. So does a dealt loop, whose trip is
+            # a vector already: r02_big_sum 5.28 us, against 5.47 with 8 and 5.45 with 2.)
+            most = 8
+            if (self._spread > 1 and not self._in_loop) or id(body) in self._dealt:
+                most = _SHORT_UNROLL
             factor = 1 if has_loop or not ours else next(
-                (f for f in (8, 4, 2) if n % f == 0 and f * size <= _PARTIAL_UNROLL_BUDGET * self.unroll_scale), 1)
+                (f for f in (8, 4, 2) if f <= most and n % f == 0
+                 and f * size <= _PARTIAL_UNROLL_BUDGET * self.unroll_scale), 1)
             self._counted_loop(var, start, end, step, body, factor, uniform=True)
         elif trips is not None and trips[1] == 1:
             self._at_most_once(var, start, end, body)
@@ -125,6 +171,124 @@ class Loops:
 
     def _copy(self, var: str, value: Lin, body, annotate: bool, hoist: Mark | None = None,
               stmts=None, before=None, after=None) -> None:
+        """A trip of a loop: one copy of its body with `var` bound to `value`; of a loop that
+        deals its elements out in runs (_deal), one copy for each element of the run."""
+        run = self._dealt.get(id(body), 1) if stmts is None else 1
+        chains = self._chains.get(id(body), {}) if stmts is None else {}
+        for k in range(run):
+            def partials(k=k) -> None:  # the k-th neighbour folds into the k-th partial
+                for name, regs in chains.items():
+                    self.scopes.define(name, regs[k - 1])
+                if before is not None:
+                    before()
+            self._copy_once(var, Lin(value.reg, value.const + k), body, annotate and k == 0, hoist, stmts,
+                            partials if k and chains else before, after)
+
+    def _spread_lanes(self, tile, extents: list[int]) -> int:
+        """How many lanes each cell of the Tile gets, when its launch has threads to spare and
+        its work can be split among them; else 1.
+
+        A matmul of 64 cells launched as a block of 256 threads leaves 192 threads idle, and
+        its two warps walk 2048 products each. A multiprocessor issues instructions faster
+        to eight warps than to two, so each cell is given 4 lanes: lane p takes the trips
+        p, p + 4, ... of every reduction, a butterfly over the 4 adds their sums, and only the
+        first stores (lower.visit_Loop, visit_Write). The sums are regrouped. The trips are
+        dealt in turn because the lanes then read neighbours: with a quarter of the range
+        each, every lane read a cache line of its own, and the kernel took 1.5x the time it
+        had before.
+
+        That takes a Tile of plain statements whose loops are all seeded sums of loaded
+        products over a constant range, a multiple of four steps a lane, and no shared memory.
+        """
+        block, launched = self.kernel.block, self.kernel.launched_threads
+        cells = math.prod(extents)
+        if not options.on("spread") or self.shared or block is None or launched is None or launched < 2 * cells:
+            return 1
+        lanes = min(_MAX_SPREAD, 1 << ((launched // cells).bit_length() - 1))
+        while lanes > 1 and block % lanes:
+            lanes //= 2
+        plain = (Assign, Accum, Let, Select, Load, Write, Loop)
+        if lanes < 2 or any(not isinstance(stmt, plain) for stmt in statements(tile.body)) \
+                or {"lane", "warp"} & names_used(tile.body):
+            return 1
+        loops = [stmt for stmt in tile.body if isinstance(stmt, Loop)]
+        folded = [s.name for loop in loops for s in loop.body if isinstance(s, Accum)]
+        if not loops or len(folded) != len(set(folded)) or any(not self._spreads(loop, lanes) for loop in loops) \
+                or max(loop.axis.extent.as_static() for loop in loops) < _MIN_SPREAD_TRIPS:
+            return 1
+        return lanes
+
+    def _spreads(self, loop, lanes: int) -> bool:
+        """Whether `lanes` lanes can each take a part of the loop's range (_spread_lanes)."""
+        trips = loop.axis.extent.as_static()
+        if not loop.seed or trips is None or trips % (4 * lanes):
+            return False
+        for stmt in loop.body:
+            if isinstance(stmt, Load):
+                if not self._input(stmt) or self._buffer_dtype(stmt.input) is not dt.F32:
+                    return False
+            elif isinstance(stmt, Accum):
+                if stmt.op.name != "add" or stmt.base or dt.dtype(stmt.dtype) is not dt.F32:
+                    return False
+            elif not isinstance(stmt, (Assign, Let)):
+                return False
+        return True
+
+    def _deal(self, loop, siblings) -> int:
+        """How many consecutive elements a trip of the strided loop `loop` takes, when it may
+        take more than the one the IR gives it; else 1.
+
+        T cooperating threads sum a long input as `for i in c..N:T: acc += x[i]`, thread c
+        taking every T-th element, and combine their partials afterwards. Which thread folds
+        which element is free while every element is folded once and the partials meet in
+        one combine. So thread c takes the elements 4c .. 4c+3 of every 4T instead: four
+        neighbours, which load as one vector, a quarter of the loads. The sum is regrouped, so
+        its rounding changes (a max or min is the same either way).
+
+        That holds when: the loop starts at a Tile axis that counts the T threads and steps by
+        T, over a multiple of 4T elements; its body only loads from inputs at the loop's own
+        index as the last, computes, and folds by add, max or min; and every accumulator goes
+        next into a WarpShuffle that combines it by the same fold over the warp, then (when
+        more than a warp cooperates) through shared memory into a TreeHalve over all the
+        warps, with nothing else reading it on the way. `siblings` are the statements the
+        loop is among.
+        """
+        if not options.on("deal") or id(loop) not in self._tile_top:
+            return 1
+        var, start, step = loop.axis.name, loop.start, loop.step
+        total = loop.axis.extent.as_static()
+        if type(start).__name__ != "Var" or not isinstance(step, Literal) or loop.end is not None or total is None:
+            return 1
+        threads = self._tile_extents.get(start.name)
+        if threads != step.value or total % (_DEAL * threads) or total // threads < _MIN_DEAL_TRIPS:
+            return 1
+        folds: dict[str, str] = {}
+        for stmt in loop.body:
+            if isinstance(stmt, Load):
+                last = stmt.index[-1] if stmt.index else None
+                if (not self._input(stmt) or type(last).__name__ != "Var" or last.name != var
+                        or var in names_used(stmt.index[:-1]) or self._buffer_dtype(stmt.input) is not dt.F32):
+                    return 1
+            elif isinstance(stmt, Accum):
+                if stmt.op.name not in ("add", "maximum", "minimum") or stmt.base or stmt.name in folds \
+                        or dt.dtype(stmt.dtype) is not dt.F32:
+                    return 1
+                folds[stmt.name] = stmt.op.name
+            elif isinstance(stmt, Assign):
+                if var in stmt.args:
+                    return 1
+            elif not isinstance(stmt, Let) or var in names_used(stmt.value):
+                return 1
+        if not folds:
+            return 1
+        after = siblings[next(k for k, s in enumerate(siblings) if s is loop) + 1:]
+        for name, op in folds.items():
+            if not _combined(name, op, after, threads):
+                return 1
+        return _DEAL
+
+    def _copy_once(self, var: str, value: Lin, body, annotate: bool, hoist: Mark | None = None,
+                   stmts=None, before=None, after=None) -> None:
         """One copy of a loop body with `var` bound to `value`. Index arithmetic that does not
         depend on the copy moves to `hoist` (by default, the start of this copy) and is shared
         with the copies that follow. An accumulator that merged copies follow gets its trip's

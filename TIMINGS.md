@@ -603,12 +603,12 @@ On the RTX 5090 no problem was more than 3% slower than the reference. On the L4
 
 ## Head to head with the winning compilers: an NVIDIA L40S
 
-The state of the repository now. The organizers' write-up names two winning compilers, and both are public: [shubham-jadhav-FiatLux/emmy-ptx-compiler](https://github.com/shubham-jadhav-FiatLux/emmy-ptx-compiler) (here *winner 1*, at commit `36a6138`) and [N00bcak/emmy-hackathon-2026](https://github.com/N00bcak/emmy-hackathon-2026) (*winner 2*, at `26da042`). This race has six compilers take turns on one GPU: ptxc now, ptxc as the section above measured it (commit `f830871`), ptxc as submitted (`5e09eb8`), the two winners with their default flags, and the reference (Emmy's CUDA through NVRTC). The problems are the 347 above and the 11 of the organizers' hidden set, which they published after the event (`problems/hidden`): 358.
+The state of the repository now. The organizers' write-up names two winning compilers, and both are public: [shubham-jadhav-FiatLux/emmy-ptx-compiler](https://github.com/shubham-jadhav-FiatLux/emmy-ptx-compiler) (here *winner 1*, at commit `36a6138`) and [N00bcak/emmy-hackathon-2026](https://github.com/N00bcak/emmy-hackathon-2026) (*winner 2*, at `26da042`). This race has six compilers take turns on one GPU: ptxc now, ptxc as it was at the first race against the winners (commit `373b423`), ptxc as submitted (`5e09eb8`), the two winners with their default flags, and the reference (Emmy's CUDA through NVRTC). The problems are the 347 above and the 11 of the organizers' hidden set, which they published after the event (`problems/hidden`): 358.
 
 | compiler | problems passed | what fails |
 |---|---|---|
 | ptxc now | 358 | |
-| ptxc, the section above | 358 | |
+| ptxc at the first race | 358 | |
 | ptxc as submitted | 358 | |
 | winner 1 | 357 | `c_f64_x_a_cross`: ptxas rejects the module |
 | winner 2 | 249 | 105 problems outside the five f32 categories, most in f16, f64 or i32, data types the hackathon did not ask for; and 4 of the 149 f32 ones: `x_a_causal` does not compile, and `v_p_gelu_tanh`, `x_p_sin_wide` and `x_p_fma_5000` come out outside this repository's tolerances (by 5e-6, 8e-6 and 1e-6) |
@@ -619,23 +619,25 @@ Time as a multiple of another compiler's, geometric mean over the problems both 
 | set | problems | ptxc / reference | winner 1 / reference | winner 2 / reference | ptxc / winner 1 | ptxc / winner 2 |
 |---|---|---|---|---|---|---|
 | pointwise | 49 | 1.00× | 1.04× | 1.00× (45) | 0.96× | 1.00× (46) |
-| reductions | 23 | 0.96× | 0.94× | 0.97× | 1.02× | 0.99× |
-| matmul | 23 | 0.88× | 0.90× | 1.01× | 0.97× | 0.87× |
-| fused | 22 | 0.96× | 0.95× | 0.99× | 1.01× | 0.97× |
-| attention | 32 | 0.14× | 0.14× | 0.27× (31) | 0.97× | 0.51× (31) |
-| data types | 19 | 1.00× | 1.02× | 1.01× (13) | 0.99× | 0.99× (16) |
-| f16 matmul on tensor cores | 9 | 0.99× | 0.99× | none passes | 1.00× | none passes |
-| f16 attention on tensor cores | 9 | 0.81× | 0.95× | 1.02× (1) | 0.85× | 0.31× (1) |
+| reductions | 23 | 0.94× | 0.94× | 0.97× | 1.01× | 0.98× |
+| matmul | 23 | 0.87× | 0.91× | 1.01× | 0.96× | 0.85× |
+| fused | 22 | 0.95× | 0.95× | 0.99× | 1.00× | 0.96× |
+| attention | 32 | 0.13× | 0.14× | 0.27× (31) | 0.91× | 0.48× (31) |
+| data types | 19 | 1.01× | 1.01× | 1.02× (13) | 1.00× | 0.98× (16) |
+| f16 matmul on tensor cores | 9 | 0.98× | 0.98× | none passes | 1.00× | none passes |
+| f16 attention on tensor cores | 9 | 0.82× | 0.97× | 1.02× (1) | 0.84× | 0.31× (1) |
 | the open problems in f16, f64 and i32 | 39 | 0.80× | 0.86× | 1.00× (24) | 0.93× | 0.94× (26) |
-| attention and reductions in f16 and f64 | 98 | 0.44× | 0.61× | 1.00× (27) | 0.73× | 0.94× (30) |
+| attention and reductions in f16 and f64 | 98 | 0.44× | 0.62× | 1.01× (27) | 0.73× | 0.94× (30) |
 | ops no other problem uses | 24 | 1.00× | 1.00× | 1.00× (20) | 1.00× | 1.00× (20) |
-| the organizers' hidden set | 11 | 0.79× | 0.81× | 0.85× | 0.97× | 0.93× |
-| **all f32 (the five categories)** | 149 | 0.63× | 0.64× | 0.75× (144) | 0.98× | 0.84× (145) |
-| **all** | 358 | 0.63× | 0.71× | 0.84× (240) | 0.90× | 0.88× (249) |
+| the organizers' hidden set | 11 | 0.78× | 0.80× | 0.84× | 0.97× | 0.92× |
+| **all f32 (the five categories)** | 149 | 0.62× | 0.64× | 0.75× (144) | 0.96× | 0.82× (145) |
+| **all** | 358 | 0.63× | 0.71× | 0.84× (240) | 0.89× | 0.87× (249) |
 
-Over the 240 problems that all six pass, ptxc is 1.36× faster than the reference, winner 1 1.33×, winner 2 1.20×, ptxc as of the section above 1.29× and ptxc as submitted 1.12×.
+Over the 240 problems that all six pass, ptxc is 1.37× faster than the reference, winner 1 1.33×, winner 2 1.19×, ptxc at the first race 1.36× and ptxc as submitted 1.12×.
 
-**Against winner 1 this is a tie with a small lead, not a win on every kernel.** Over the 149 f32 problems ptxc takes 0.98× its time. Of the 36 that take either compiler over 4.5 µs, ptxc is faster by more than 3% on 11, slower by more than 3% on 16 and within 3% on 9; the leads are larger than the deficits (those 36: 0.91×). Outside f32 ptxc leads by more, on the f64 problems above all, where winner 1's lane blocking does not apply.
+**Against winner 1.** Over the 149 f32 problems ptxc takes 0.96× its time. Of the 35 that take either compiler over 4.5 µs, ptxc is faster by more than 3% on 17, slower by more than 3% on 2 and within 3% on 16 (those 35: 0.84×). At the first race the same count was 11 faster and 16 slower. Outside f32 ptxc leads by more, on the f64 problems above all, where winner 1's lane blocking does not apply.
+
+**Against itself.** Every change since the first race was kept only if no problem got slower: of the 358 problems, 25 over 4.5 µs are faster than at the first race by more than 3% and 0 slower. 37 problems, all under 3.5 µs, read 2% to 6% slower in this run; raced again alone with 8 rounds, each was within 1% of the first race's compiler, so that was the run.
 
 ### The hidden set (11 problems)
 
@@ -643,97 +645,112 @@ Eight of the 11 run at the launch floor of this GPU, about 3.3 µs, whatever the
 
 | problem | ptxc now (µs) | ptxc as submitted | winner 1 | winner 2 | reference |
 |---|---|---|---|---|---|
-| `h_a1_attention_96` | 5.57 | 56.61 | 6.63 | 11.54 | 64.89 |
-| `h_m2_matmul_tall` | 9.72 | 9.68 | 9.79 | 9.84 | 10.03 |
-| `h_m1_matmul_256` | 5.38 | 5.34 | 5.59 | 5.37 | 5.34 |
-| `h_r3_sq_sum` | 3.24 | 3.37 | 3.31 | 3.35 | 3.51 |
-| `h_r1_sum_4096` | 3.29 | 3.32 | 3.35 | 3.38 | 3.36 |
-| `h_f1_layerscale` | 3.27 | 3.30 | 3.35 | 3.29 | 3.36 |
-| `h_p2_abs_scale` | 3.26 | 3.35 | 3.31 | 3.30 | 3.34 |
-| `h_p3_sigmoid` | 3.33 | 3.28 | 3.30 | 3.31 | 3.33 |
-| `h_r2_row_mean` | 3.30 | 3.33 | 3.29 | 3.33 | 3.30 |
-| `h_p1_sub` | 3.28 | 3.51 | 3.33 | 3.28 | 3.29 |
-| `h_f2_softmax_512` | 3.23 | 3.22 | 3.26 | 3.28 | 3.24 |
+| `h_a1_attention_96` | 5.64 | 56.47 | 6.70 | 11.56 | 64.69 |
+| `h_m2_matmul_tall` | 9.63 | 9.65 | 9.71 | 9.78 | 9.91 |
+| `h_m1_matmul_256` | 4.81 | 5.42 | 5.64 | 5.41 | 5.45 |
+| `h_r3_sq_sum` | 3.29 | 3.30 | 3.30 | 3.32 | 3.57 |
+| `h_r2_row_mean` | 3.28 | 3.30 | 3.29 | 3.28 | 3.37 |
+| `h_p1_sub` | 3.27 | 3.29 | 3.25 | 3.30 | 3.35 |
+| `h_f1_layerscale` | 3.35 | 3.33 | 3.34 | 3.30 | 3.33 |
+| `h_p2_abs_scale` | 3.28 | 3.29 | 3.27 | 3.32 | 3.33 |
+| `h_f2_softmax_512` | 3.27 | 3.32 | 3.31 | 3.30 | 3.32 |
+| `h_r1_sum_4096` | 3.31 | 3.29 | 3.27 | 3.31 | 3.31 |
+| `h_p3_sigmoid` | 3.26 | 3.24 | 3.25 | 3.26 | 3.23 |
 
 ### f32 attention (32 problems)
 
 By ptxc's time over winner 1's.
 
-| problem | ptxc now (µs) | the section above | winner 1 | winner 2 | reference | now / winner 1 |
+| problem | ptxc now (µs) | at the first race | winner 1 | winner 2 | reference | now / winner 1 |
 |---|---|---|---|---|---|---|
-| `w_a_512x64` | 12.34 | 22.93 | 25.88 | 34.27 | 380.75 | 0.48× |
-| `a01_attention` | 4.24 | 6.01 | 6.16 | 3.94 | 80.00 | 0.69× |
-| `y_a_64x64x256x64` | 9.36 | 16.49 | 12.65 | 20.46 | 263.77 | 0.74× |
-| `y_a_32x128x256x64` | 21.05 | 20.96 | 26.09 | 35.00 | 35.87 | 0.81× |
-| `y_s_2x2x64x32` | 7.15 | 11.35 | 8.64 | 7.90 | 79.98 | 0.83× |
-| `v_a_rect` | 5.72 | 8.54 | 6.45 | 8.16 | 38.87 | 0.89× |
-| `y_s_2x2x32x32` | 11.67 | 31.13 | 13.00 | 17.04 | 496.67 | 0.90× |
-| `y_a_256x32x256x32` | 4.78 | 7.83 | 5.05 | 7.30 | 83.74 | 0.95× |
-| `w_a_sdpa` | 4.44 | 7.12 | 4.64 | 10.69 | 49.40 | 0.96× |
-| `y_a_64x32x16x32` | 3.45 | 3.46 | 3.50 | 3.64 | 3.81 | 0.98× |
-| `x_a_48x80x40` | 5.90 | 5.94 | 5.99 | 7.11 | 7.12 | 0.99× |
-| `x_a_long_kv` | 67.31 | 98.50 | 68.00 | 1138.46 | 2006.42 | 0.99× |
-| `x_a_16` | 3.30 | 3.32 | 3.33 | 5.63 | 4.92 | 0.99× |
-| `y_s_2x4x16x64` | 3.35 | 3.33 | 3.35 | 3.39 | 16.43 | 1.00× |
-| `y_a_64x64x32x64` | 3.35 | 3.36 | 3.34 | 3.34 | 15.03 | 1.00× |
-| `y_s_1x2x48x64` | 4.46 | 8.84 | 4.44 | 9.47 | 30.63 | 1.01× |
-| `y_s_2x2x32x64` | 3.31 | 4.49 | 3.28 | 3.47 | 29.63 | 1.01× |
-| `x_a_sdpa_b2h4` | 3.32 | 3.46 | 3.29 | 3.35 | 12.84 | 1.01× |
-| `a02_attention_128` | 3.96 | 4.86 | 3.87 | 4.28 | 31.48 | 1.02× |
-| `y_a_16x64x512x64` | 22.58 | 221.94 | 22.00 | 403.67 | 442.13 | 1.03× |
-| `y_a_32x64x64x64` | 3.94 | 5.54 | 3.83 | 4.10 | 66.07 | 1.03× |
-| `y_s_1x1x256x64` | 40.18 | 43.42 | 38.94 | 129.02 | 289.96 | 1.03× |
-| `x_a_causal` | 5.11 | 8.64 | 4.94 | fails | 24.73 | 1.03× |
-| `y_s_4x2x32x64` | 4.57 | 6.60 | 4.38 | 61.56 | 34.72 | 1.04× |
-| `v_a_256x16` | 9.19 | 9.13 | 8.70 | 10.09 | 8.73 | 1.06× |
-| `y_a_96x64x96x48` | 5.80 | 7.84 | 5.46 | 4.65 | 60.82 | 1.06× |
-| `y_s_1x8x64x32` | 5.77 | 8.13 | 5.43 | 11.02 | 24.96 | 1.06× |
-| `y_s_1x4x128x64` | 7.41 | 11.96 | 6.81 | 8.91 | 122.20 | 1.09× |
-| `y_a_48x32x48x32` | 4.32 | 5.82 | 3.95 | 26.72 | 17.97 | 1.09× |
-| `y_a_128x64x128x64` | 5.31 | 6.59 | 4.75 | 4.95 | 80.89 | 1.12× |
-| `v_a_32x64` | 5.96 | 10.10 | 4.76 | 27.29 | 23.08 | 1.25× |
-| `x_a_cross` | 28.14 | 28.11 | 19.02 | 102.14 | 112.66 | 1.48× |
+| `w_a_512x64` | 11.47 | 12.12 | 25.89 | 34.15 | 380.53 | 0.44× |
+| `a01_attention` | 4.23 | 4.23 | 6.10 | 3.93 | 79.92 | 0.69× |
+| `y_s_1x1x256x64` | 27.36 | 40.12 | 38.96 | 129.09 | 290.13 | 0.70× |
+| `y_a_64x64x256x64` | 8.90 | 9.38 | 12.63 | 20.48 | 263.71 | 0.70× |
+| `y_a_32x128x256x64` | 20.54 | 20.37 | 25.94 | 33.73 | 35.04 | 0.79× |
+| `y_s_2x2x64x32` | 6.93 | 7.17 | 8.74 | 7.98 | 79.61 | 0.79× |
+| `v_a_rect` | 5.31 | 5.75 | 6.45 | 8.23 | 38.21 | 0.82× |
+| `y_a_256x32x256x32` | 4.44 | 4.97 | 5.13 | 7.46 | 83.52 | 0.86× |
+| `y_s_2x2x32x32` | 11.65 | 11.63 | 13.04 | 17.07 | 496.88 | 0.89× |
+| `y_a_16x64x512x64` | 20.22 | 22.57 | 21.69 | 404.55 | 441.81 | 0.93× |
+| `v_a_32x64` | 4.64 | 6.06 | 4.89 | 27.44 | 23.22 | 0.95× |
+| `y_a_32x64x64x64` | 3.73 | 3.92 | 3.90 | 4.11 | 66.14 | 0.96× |
+| `v_a_256x16` | 8.30 | 8.96 | 8.66 | 9.80 | 8.65 | 0.96× |
+| `x_a_48x80x40` | 5.70 | 5.87 | 5.93 | 7.23 | 7.23 | 0.96× |
+| `w_a_sdpa` | 4.54 | 4.47 | 4.69 | 10.72 | 49.66 | 0.97× |
+| `x_a_long_kv` | 66.80 | 66.84 | 68.02 | 1138.85 | 1958.11 | 0.98× |
+| `y_a_96x64x96x48` | 5.33 | 5.71 | 5.40 | 4.54 | 61.27 | 0.99× |
+| `y_a_64x32x16x32` | 3.44 | 3.43 | 3.48 | 3.61 | 3.80 | 0.99× |
+| `y_a_128x64x128x64` | 4.79 | 5.36 | 4.85 | 4.99 | 80.72 | 0.99× |
+| `a02_attention_128` | 3.83 | 3.93 | 3.86 | 4.25 | 31.50 | 0.99× |
+| `y_s_1x4x128x64` | 6.83 | 7.44 | 6.88 | 8.89 | 122.47 | 0.99× |
+| `y_s_2x4x16x64` | 3.29 | 3.30 | 3.32 | 3.37 | 16.01 | 0.99× |
+| `y_s_4x2x32x64` | 4.39 | 4.57 | 4.40 | 61.40 | 34.60 | 1.00× |
+| `y_s_2x2x32x64` | 3.26 | 3.32 | 3.25 | 3.49 | 29.61 | 1.00× |
+| `y_s_1x2x48x64` | 4.47 | 4.47 | 4.44 | 9.45 | 30.57 | 1.01× |
+| `y_a_48x32x48x32` | 3.98 | 4.32 | 3.95 | 26.99 | 17.93 | 1.01× |
+| `x_a_sdpa_b2h4` | 3.37 | 3.44 | 3.34 | 3.38 | 12.62 | 1.01× |
+| `y_s_1x8x64x32` | 5.45 | 5.68 | 5.39 | 11.01 | 24.97 | 1.01× |
+| `x_a_16` | 3.48 | 3.30 | 3.42 | 5.96 | 5.17 | 1.02× |
+| `y_a_64x64x32x64` | 3.38 | 3.36 | 3.29 | 3.37 | 15.01 | 1.03× |
+| `x_a_causal` | 5.19 | 5.20 | 5.05 | fails | 24.78 | 1.03× |
+| `x_a_cross` | 20.26 | 28.16 | 18.98 | 102.40 | 112.81 | 1.07× |
 
-### Where ptxc trails winner 1 (f32, over 4.5 µs, by more than 3%): 16 problems
+### The 16 problems that trailed winner 1 at the first race
 
-| problem | ptxc (µs) | winner 1 (µs) | ptxc / winner 1 | what winner 1 does |
+Times in µs. The first two columns are the first race's, the others this one's.
+
+| problem | ptxc then | winner 1 then | ptxc now | winner 1 now | now / winner 1 | what changed |
+|---|---|---|---|---|---|---|
+| `x_a_cross` | 28.14 | 19.02 | 20.26 | 18.98 | 1.07× | rows of 11 cells shared in parts of 8 and 4 lanes that take turns through the launch (`pad`, `mix`), 32 blocks unrolled |
+| `r02_big_sum` | 6.55 | 5.23 | 5.27 | 5.18 | 1.02× | each thread takes runs of 4 neighbours, a vector load, into 4 partials (`deal`, `chains`); the tree folded in registers (`tree`) |
+| `v_a_32x64` | 5.96 | 4.76 | 4.64 | 4.89 | 0.95× | the parts of 16 and 8 lanes take turns through the launch (`mix`) |
+| `w_m_skinny` | 14.83 | 11.96 | 11.23 | 12.02 | 0.93× | the launch's idle threads join: 4 lanes a cell (`spread`) |
+| `m01_matmul_512` | 16.32 | 14.35 | 15.11 | 13.75 | 1.10× | half the block's threads compute two patches each (`jam`) |
+| `w_f_swiglu` | 5.82 | 5.17 | 5.08 | 5.21 | 0.98× | the tree folded in registers (`tree`) |
+| `y_a_128x64x128x64` | 5.31 | 4.75 | 4.79 | 4.85 | 0.99× | the weights of four keys read as one vector (`tight`) |
+| `y_s_1x4x128x64` | 7.41 | 6.81 | 6.83 | 6.88 | 0.99× | the weights of four keys read as one vector (`tight`) |
+| `x_f_colnorm` | 5.54 | 5.20 | 5.19 | 5.22 | 0.99× | the tree folded in registers (`tree`) |
+| `y_s_1x8x64x32` | 5.77 | 5.43 | 5.45 | 5.39 | 1.01× | the weights of four keys read as one vector (`tight`) |
+| `y_a_96x64x96x48` | 5.80 | 5.46 | 5.33 | 5.40 | 0.99× | the weights of four keys read as one vector (`tight`) |
+| `w_f_softmax_dim0` | 12.59 | 11.88 | 12.17 | 11.92 | 1.02× | one exp where two were taken (`oneexp`) |
+| `v_a_256x16` | 9.19 | 8.70 | 8.30 | 8.66 | 0.96× | one exp where two were taken (`oneexp`) |
+| `y_s_4x2x32x64` | 4.57 | 4.38 | 4.39 | 4.40 | 1.00× | the weights of four keys read as one vector (`tight`) |
+| `x_a_causal` | 5.11 | 4.94 | 5.19 | 5.05 | 1.03× | nothing: 4 rows a thread, whose weights were a vector already |
+| `y_s_1x1x256x64` | 40.18 | 38.94 | 27.36 | 38.96 | 0.70× | 64 blocks unrolled (`unroll`), weights read as vectors (`tight`) |
+
+### Where ptxc trails winner 1 (f32, over 4.5 µs, by more than 3%): 2 problems
+
+| problem | ptxc (µs) | winner 1 (µs) | ptxc / winner 1 | the difference |
 |---|---|---|---|---|
-| `x_a_cross` | 28.14 | 19.02 | 1.48× | rows of 11 cells; winner 1 shares them on groups of 8 and 4 lanes, here groups under 8 lanes did not pay and the kernel shares nothing |
-| `r02_big_sum` | 6.55 | 5.23 | 1.25× | winner 1 gives each thread a contiguous chunk of the input (vector loads), regrouping the sum |
-| `v_a_32x64` | 5.96 | 4.76 | 1.25× | rows of 22 cells in two parts (16 + 8 lanes): the part of 8 lanes sets the kernel's time |
-| `w_m_skinny` | 14.83 | 11.96 | 1.24× | winner 1 has the launch's idle threads share each cell's dot product |
-| `m01_matmul_512` | 16.32 | 14.35 | 1.14× | winner 1 computes two cells a thread, which share their loads |
-| `w_f_swiglu` | 5.82 | 5.17 | 1.13× |  |
-| `y_a_128x64x128x64` | 5.31 | 4.75 | 1.12× |  |
-| `y_s_1x4x128x64` | 7.41 | 6.81 | 1.09× |  |
-| `x_f_colnorm` | 5.54 | 5.20 | 1.06× |  |
-| `y_s_1x8x64x32` | 5.77 | 5.43 | 1.06× |  |
-| `y_a_96x64x96x48` | 5.80 | 5.46 | 1.06× |  |
-| `w_f_softmax_dim0` | 12.59 | 11.88 | 1.06× |  |
-| `v_a_256x16` | 9.19 | 8.70 | 1.06× |  |
-| `y_s_4x2x32x64` | 4.57 | 4.38 | 1.04× |  |
-| `x_a_causal` | 5.11 | 4.94 | 1.03× |  |
-| `y_s_1x1x256x64` | 40.18 | 38.94 | 1.03× |  |
+| `m01_matmul_512` | 15.11 | 13.75 | 1.10× | both compute two patches a thread on half the block; what is left has not been found (winner 2 takes 13.0 µs here) |
+| `x_a_cross` | 20.26 | 18.98 | 1.07× | both share rows of 11 cells in parts of 8 and 4 lanes, unrolled; what is left has not been found |
 
-### Where it leads (same bounds): 11 problems
+### Where it leads (same bounds): 17 problems
 
 | problem | ptxc (µs) | winner 1 (µs) | ptxc / winner 1 |
 |---|---|---|---|
-| `z_p_pow_frac_big` | 3.32 | 22.30 | 0.15× |
-| `x_m_linear_bias` | 13.26 | 42.45 | 0.31× |
-| `w_a_512x64` | 12.34 | 25.88 | 0.48× |
-| `a01_attention` | 4.24 | 6.16 | 0.69× |
-| `y_a_64x64x256x64` | 9.36 | 12.65 | 0.74× |
-| `y_a_32x128x256x64` | 21.05 | 26.09 | 0.81× |
-| `y_s_2x2x64x32` | 7.15 | 8.64 | 0.83× |
-| `v_a_rect` | 5.72 | 6.45 | 0.89× |
-| `y_s_2x2x32x32` | 11.67 | 13.00 | 0.90× |
-| `y_a_256x32x256x32` | 4.78 | 5.05 | 0.95× |
-| `w_a_sdpa` | 4.44 | 4.64 | 0.96× |
+| `z_p_pow_frac_big` | 3.33 | 22.30 | 0.15× |
+| `x_m_linear_bias` | 13.28 | 42.44 | 0.31× |
+| `w_a_512x64` | 11.47 | 25.89 | 0.44× |
+| `a01_attention` | 4.23 | 6.10 | 0.69× |
+| `y_s_1x1x256x64` | 27.36 | 38.96 | 0.70× |
+| `y_a_64x64x256x64` | 8.90 | 12.63 | 0.70× |
+| `y_a_32x128x256x64` | 20.54 | 25.94 | 0.79× |
+| `y_s_2x2x64x32` | 6.93 | 8.74 | 0.79× |
+| `v_a_rect` | 5.31 | 6.45 | 0.82× |
+| `y_a_256x32x256x32` | 4.44 | 5.13 | 0.86× |
+| `y_s_2x2x32x32` | 11.65 | 13.04 | 0.89× |
+| `y_a_16x64x512x64` | 20.22 | 21.69 | 0.93× |
+| `w_m_skinny` | 11.23 | 12.02 | 0.93× |
+| `v_a_32x64` | 4.64 | 4.89 | 0.95× |
+| `v_a_256x16` | 8.30 | 8.66 | 0.96× |
+| `x_a_48x80x40` | 5.70 | 5.93 | 0.96× |
+| `w_a_sdpa` | 4.54 | 4.69 | 0.97× |
 
 ### How these were measured
 
 * **One run, six compilers.** `tools/gpu_runner.py --compiler a,b,c,d,e,f --rounds 4 --iters 100` on one NVIDIA L40S from Modal: every problem runs under each compiler in turn in one container, the order reversed on alternate rounds, and a compiler's time is the lowest of its 4 rounds. Times of different runs do not compare (the launch floor moves from container to container), so only ratios within this run are given.
 * **The winners' compilers** were cloned at the commits named above and run unchanged with their default flags (`python compile.py kernel.ir.json`), as the organizers' runner called them; each ran as an unprivileged user without network access. Their PTX was assembled by the same ptxas (13.x, `-arch=sm_89`) as ptxc's.
 * **Not the organizers' figures.** Their write-up reports the winners as 1.34× and 1.24× faster than their NVCC build over 257 tests on an RTX 5090. The 257 tests are not published (the hidden set in the repository has 11 problems), the GPU here is an L40S, and the reference here is NVRTC's build of Emmy's CUDA. The ranking of the three compilers here is this run's.
-* **Results differ in rounding** from the section above for attention: online softmax is now updated once for a block of keys (`--disable block+split` gives the bits of the unshared kernel, which the unit tests check in the simulator). All 358 problems pass their tolerances on the GPU, and every kernel passes in `ptxsim` with its checks on (15/15, 11/11, 23/23 and 332/332 by folder).
+* **Results differ in rounding** from the IR's order where a sum is regrouped: attention's softmax by block and keys shared by lanes (`block`, `split`), long sums dealt in vectors (`deal`, `chains`), and cells spread over idle threads (`spread`). `--disable block+split+deal+chains+spread` keeps the order, and the other rewrites keep every bit, which the unit tests check in the simulator. All 358 problems pass their tolerances on the GPU, and every kernel passes in `ptxsim` with its checks on (15/15, 11/11, 23/23 and 332/332 by folder).
