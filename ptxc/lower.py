@@ -25,6 +25,7 @@ from .fmath import ONE
 from .index import ZERO, IndexCompiler, Lin
 from .irtree import defines, names_used, statements, string_leaves, walk
 from .kernel import Kernel
+from .jam import jammed
 from .lanes import Lanes, cell_strides, padded_strides
 from .loops import Loops
 from .ptx import PtxBuilder, address, is_register, register_class, render_module, vector
@@ -44,6 +45,9 @@ _ONE_WAVE = 16
 # gain up to the largest launch measured, 128 blocks: fewer than an RTX 5090 (170) or an L40S
 # (142) has multiprocessors, so no two blocks need one.
 _ONE_WAVE_SHARED = 128
+# The most values, partials times states, of a halving tree that every thread folds in registers
+# (_tree_in_registers).
+_TREE_IN_REGISTERS = 12
 
 
 def one_wave(kernel: Kernel, shared: bool) -> bool:
@@ -74,6 +78,9 @@ class SharedArray:
 
 class KernelLowering(Loops, Lanes, TensorCores):
     def __init__(self, kernel: Kernel, unroll_scale: float = 1.0, lane_slot: int | None = None) -> None:
+        # (two cells a thread where that applies: jam.py; the loops that compute both are
+        # twice the size and unroll as they did)
+        kernel, self._jammed = jammed(kernel)
         self.kernel = kernel
         # The unrolling budgets below are multiplied by this; compile_file lowers it when the
         # PTX would not fit the runner (0: only what the IR asks for or fragments need).
@@ -111,6 +118,13 @@ class KernelLowering(Loops, Lanes, TensorCores):
         self.lane_slot = lane_slot
         self.lane_need = 0
         self._has_cell: str | None = None  # the predicate of a lane with a cell, where not all have one
+        self._dealt: dict[int, int] = {}   # loop body -> the neighbours a trip of it takes (loops._deal)
+        self._chains: dict[int, dict[str, list[str]]] = {}  # dealt loop body -> accumulator -> its other partials
+        self._spread = 1                   # lanes a cell has, when the launch has threads to spare
+        self._kept: dict | None = None     # in unrolled blocks: the loads every block has alike (lanes._shared_part)
+        self._within = ""                  # the lane's number within its row or cell, where rows have lanes of their own
+        self._tile_body: list = []
+        self._tile_extents: dict[str, int] = {}
         self._cold: list[str] = []  # the labels the gates branch to (lanes._gate)
         self._held = 0  # values the loads of the shared loop being emitted may hold ahead (lanes.Plan)
         self._frags: dict[str, list[list[str]]] = {}  # fragment array -> registers of each fragment
@@ -188,6 +202,7 @@ class KernelLowering(Loops, Lanes, TensorCores):
     def _stmts(self, body, *, annotate: bool = True) -> None:
         stmts = list(body)
         guarded = self._guarded_selects(stmts)
+        paired = self._exp_pairs(stmts)
         i = 0
         while i < len(stmts):
             stmt, after = stmts[i], stmts[i + 1] if i + 1 < len(stmts) else None
@@ -196,6 +211,11 @@ class KernelLowering(Loops, Lanes, TensorCores):
             if id(stmt) in guarded:
                 if guarded[id(stmt)] is not None:
                     self._select_load(stmt, guarded[id(stmt)])
+                i += 1
+                continue
+            if id(stmt) in paired:
+                if paired[id(stmt)] is not None:
+                    self._exp_pair(*paired[id(stmt)])
                 i += 1
                 continue
             if self._is_fma_pair(stmt, after):
@@ -209,6 +229,73 @@ class KernelLowering(Loops, Lanes, TensorCores):
                 raise CompileError(f"unsupported IR statement {type(stmt).__name__}")
             visit(stmt)
             i += 1
+
+    def _exp_pairs(self, stmts: list) -> dict[int, tuple | None]:
+        """The pairs of exponentials among `stmts` of which one is exp(0), each under its
+        first exp (the second exp, and a difference not yet computed there, with None):
+
+            g = maximum(a, b);  da = a - g;  ea = exp(da);  db = b - g;  eb = exp(db)
+
+        which is online softmax's step and the merge of two of its states. g is a or b, so
+        one of the differences is x - x and its exp is 1; _exp_pair takes one exp."""
+        if not options.on("oneexp"):
+            return {}
+        found: dict[int, tuple | None] = {}
+        plain = [s for s in stmts if isinstance(s, Assign)]
+        at = {id(s): k for k, s in enumerate(stmts)}
+        for top in plain:
+            if top.op.name != "maximum" or len(top.args) != 2 or top.args[0] == top.args[1]:
+                continue
+            diffs, exps = [], []
+            for x in top.args:
+                diff = [s for s in plain if s.op.name == "subtract" and tuple(s.args) == (x, top.name)]
+                exp = [s for s in plain if diff and s.op.name == "exp" and tuple(s.args) == (diff[0].name,)]
+                if len(diff) != 1 or len(exp) != 1:
+                    break
+                diffs.append(diff[0])
+                exps.append(exp[0])
+            else:
+                group = [top, *diffs, *exps]
+                first = min(exps, key=lambda s: at[id(s)])
+                typed = top.dtype is not None or all(self._types.get(x) is dt.F32 for x in top.args)
+                if not typed or any(s.dtype is not None and dt.dtype(s.dtype) is not dt.F32 for s in group) \
+                        or any(id(s) in found for s in group) \
+                        or at[id(top)] > min(at[id(s)] for s in diffs) or any(at[id(d)] > at[id(e)] for d, e in zip(diffs, exps)):
+                    continue
+                late = [d for d in diffs if at[id(d)] > at[id(first)]]
+                if any(self._reads_between(stmts, at[id(first)], at[id(d)], d) for d in late):
+                    continue
+                found[id(first)] = (top, diffs, exps, late)
+                found.update((id(s), None) for s in exps if s is not first)
+                found.update((id(d), None) for d in late)
+        return found
+
+    def _reads_between(self, stmts: list, lo: int, hi: int, stmt) -> bool:
+        """Whether a statement of stmts[lo:hi] defines what `stmt` reads: then `stmt` cannot move up to lo."""
+        needs = set(stmt.args)
+        return any(needs & defines(between) for between in stmts[lo:hi])
+
+    def _exp_pair(self, top, diffs, exps, late) -> None:
+        """ea, eb = exp(a - g), exp(b - g) for g = max(a, b), with one exp taken (_exp_pairs).
+
+        Where a >= b, g is a: da is a - a, and ea is exp(0) = 1, or NaN when a is not finite;
+        that is 1 + da. eb is exp(db). Where a < b it is the other way round, and with a NaN
+        among them max keeps the other operand, the comparison fails, and the same holds. So
+        the one exp is of whichever difference is not x - x, and the results are the bits two
+        exps give, as long as exp(0) is exactly 1 (it is in fmath._exp: 2^0 times 1 + 0)."""
+        for diff in late:  # not computed yet: its turn comes after the first exp
+            self.visit_Assign(diff)
+        a, b = (self._value(name, dt.F32) for name in top.args)
+        da, db = (self._value(diff.name, dt.F32) for diff in diffs)
+        first, other, e, one_a, one_b = self.b.reg("pred"), self.b.reg("f32"), self.b.reg("f32"), self.b.reg("f32"), self.b.reg("f32")
+        self.b.emit("setp.ge.f32", first, a, b)
+        self.b.emit("selp.f32", other, db, da, first)
+        dt.emit(self.b, "exp", e, [other], dt.F32)
+        self.b.emit("add.f32", one_a, da, ONE)
+        self.b.emit("add.f32", one_b, db, ONE)
+        for stmt, (yes, no) in zip(exps, ((one_a, e), (e, one_b))):
+            self._types[stmt.name] = dt.F32
+            self.b.emit("selp.f32", self._register(stmt.name, dt.F32), yes, no, first)
 
     def _is_fma_pair(self, stmt, after) -> bool:
         """`p = multiply(a, b)` directly followed by `acc <- add(base, p)` (base is acc itself
@@ -249,7 +336,14 @@ class KernelLowering(Loops, Lanes, TensorCores):
         gid = derive("b32", "mad.lo.s32", derive("b32", "mov.u32", "%ctaid.x"),
                      derive("b32", "mov.u32", "%ntid.x"), tid)
         self._tile_top = {id(stmt) for stmt in tile.body}
+        self._tile_body = list(tile.body)
+        self._tile_extents = {axis.name: extent for axis, extent in zip(tile.axes, extents)}
         raster, order, pad = self._placement(tile, extents, _raster_pair(tile, extents))
+        self._spread = 1
+        if raster is None and order is None and pad is None:
+            self._spread = self._spread_lanes(tile, extents)
+            if self._spread > 1:  # a row of one cell on that many lanes: the others store nothing
+                pad = (0, [(0, self._spread, 0, 1)])
         parts = [None] if pad is None else [(pad[0], *part) for part in pad[1]]
         rows = 0
         if pad is not None:  # a row has lanes of its own, not all of them with a cell (lanes._placement)
@@ -261,11 +355,11 @@ class KernelLowering(Loops, Lanes, TensorCores):
             self.b.emit("bra", self._exit(), guard=derive("pred", "setp.ge.s32", gid, cells))
         self.idx.assume(gid, Fact(0, cells - 1))  # past the guard, or no thread beyond the cells
 
-        def body(part) -> None:
+        def body(part, local: str | None = None) -> None:
             self._lane_group = self._tile_lane_groups(tile, extents, raster, order, part and (part[0], part[2], part[3]))
             self._has_cell = None
             with self.scopes.nested():
-                coords = self._decode_cell(extents, gid, raster, order, part, rows)
+                coords = self._decode_cell(extents, gid, raster, order, part, rows, local)
                 for axis, extent, coord in zip(tile.axes, extents, coords):
                     if coord.reg is not None and coord.const == 0:
                         self.idx.assume(coord.reg, Fact(0, extent - 1))
@@ -281,6 +375,30 @@ class KernelLowering(Loops, Lanes, TensorCores):
             body(parts[0])
             return
         # The body once for each part of a row: a thread runs the one its number falls in.
+        # Where they can, the parts take turns through the launch, a few rows' first parts and
+        # then the same rows' second parts, whole warps of each: a part with fewer lanes has
+        # more work a lane, and all of one part in one block made that block the kernel's time
+        # (v_a_32x64: 5.6 us with the 8-lane parts in a block of their own).
+        turn = math.lcm(*(32 // math.gcd(32, part[2]) for part in parts))  # rows whose parts fill warps
+        if options.on("mix") and rows % turn == 0:
+            every = turn * sum(part[2] for part in parts)  # threads of one turn
+            number = self.idx.reg(self._udiv(Lin(gid), every))
+            place = self.idx.reg(self._urem(Lin(gid), every))
+            before, first = self.b.mark(), 0
+            for k, part in enumerate(parts):
+                span = turn * part[2]
+                local = self.idx.reg(self.idx.add(self.idx.mul(Lin(number), Lin(None, span)), Lin(place, -first)))
+                self.idx.assume(local, Fact(0, rows * part[2] - 1))
+                if k < len(parts) - 1:
+                    (after,) = self.b.labels("cells")
+                    self.b.emit("bra", after, guard=derive("pred", "setp.ge.s32", place, first + span))
+                with self.scopes.nested(hoist=before):
+                    body(part, local)
+                if k < len(parts) - 1:
+                    self.b.emit("bra", self._exit())
+                    self.b.place(after)
+                first += span
+            return
         before = self.b.mark()
         for part in parts[:-1]:
             (after,) = self.b.labels("cells")
@@ -293,7 +411,7 @@ class KernelLowering(Loops, Lanes, TensorCores):
             body(parts[-1])
 
     def _decode_cell(self, extents: list[int], gid: str, raster: tuple[int, int, int] | None,
-                     order=None, pad=None, rows: int = 0) -> list[Lin]:
+                     order=None, pad=None, rows: int = 0, local: str | None = None) -> list[Lin]:
         """Every axis coordinate of this thread's cell. The cells are numbered row-major (the
         last axis fastest, or `order`'s: lanes._placement), except for a rasterized (m, n)
         block pair (_raster_pair): there consecutive CTAs walk `raster_group` tiles of the
@@ -306,17 +424,19 @@ class KernelLowering(Loops, Lanes, TensorCores):
             # that cell's place without being it.
             count, start, lanes, offset, cells = pad
             strides, fast = padded_strides(extents, order, count, lanes)
-            local = idx.derive("b32", "sub.s32", gid, start)
-            idx.assume(local, Fact(0, rows * lanes - 1))
+            if local is None:  # else the thread's number among the lanes of this part (visit_Tile)
+                local = idx.derive("b32", "sub.s32", gid, start)
+                idx.assume(local, Fact(0, rows * lanes - 1))
             within = idx.derive("b32", "and.b32", local, lanes - 1)
             idx.assume(within, Fact(0, lanes - 1))
+            self._within = within
             cell = within
             if cells < lanes:
                 self._has_cell = idx.derive("pred", "setp.lt.s32", within, cells)
                 cell = idx.derive("b32", "min.s32", within, cells - 1)
                 idx.assume(cell, Fact(0, cells - 1))
             listed = list(order) if order is not None else list(range(len(extents)))
-            first = {listed[0], fast[0]}  # the slowest axis of the rows, and of a row: no wrap
+            first = {listed[0], *fast[:1]}  # the slowest axis of the rows, and of a row: no wrap
             padded = []
             for i, (stride, extent) in enumerate(zip(strides, extents)):
                 coord = self._udiv(Lin(cell, offset) if i in fast else Lin(local), stride)
@@ -369,11 +489,47 @@ class KernelLowering(Loops, Lanes, TensorCores):
             end = self.idx.value(loop.end)
         else:
             end = Lin(None, loop.axis.extent.as_static())
-        self._loop(loop.axis.name, self.idx.value(loop.start), end, self.idx.value(loop.step),
-                   loop.body, loop.seed, loop.unroll)
+        start, step = self.idx.value(loop.start), self.idx.value(loop.step)
+        run = self._deal(loop, self._tile_body)
+        chains: dict[str, list[str]] = {}
+        if run > 1:  # a trip takes `run` neighbours, from run * start on (loops._deal)
+            self._dealt[id(loop.body)] = run
+            start, step = self.idx.mul(start, Lin(None, run)), Lin(None, step.const * run)
+            if options.on("chains"):
+                # Each neighbour folds into a partial of its own: `run` short chains of folds
+                # where there was one long one, joined after the loop.
+                for acc in (s for s in loop.body if isinstance(s, Accum)):
+                    d = dt.dtype(acc.dtype)
+                    chains[acc.name] = [self.b.reg(d.reg) for _ in range(run - 1)]
+                    for reg in chains[acc.name]:
+                        dt.move(self.b, reg, dt.immediate(acc.op.identity, d), d)
+                self._chains[id(loop.body)] = chains
+        self._loop(loop.axis.name, start, end, step, loop.body, loop.seed, loop.unroll)
+        for acc in (s for s in loop.body if isinstance(s, Accum) and s.name in chains):
+            d = dt.dtype(acc.dtype)
+            parts = [self.scopes.lookup(acc.name)] + chains[acc.name]
+            while len(parts) > 1:  # pairwise
+                for a, b in zip(parts[::2], parts[1::2]):
+                    dt.emit(self.b, acc.op.name, a, [a, b], d)
+                parts = parts[::2]
 
     def visit_Loop(self, loop) -> None:
         if self._share_loop(loop):  # its repeated work is shared across lanes (lanes.py)
+            return
+        if self._spread > 1 and id(loop) in self._tile_top:
+            # The cell's lanes take the trips in turn, lane p the trips p, p + lanes, ...: side by
+            # side, they read neighbours. Then they add up (loops._spread_lanes).
+            self._loop(loop.axis.name, Lin(self._within), Lin(None, loop.axis.extent.as_static()),
+                       Lin(None, self._spread), loop.body, loop.seed, loop.unroll)
+            self.b.comment(f"{loop.axis.name}: the sums of the cell's {self._spread} lanes added up")
+            sums = [s.name for s in loop.body if isinstance(s, Accum)]
+            for reg in dict.fromkeys(self.scopes.lookup(name) for name in sums):
+                total, distance = reg, self._spread // 2
+                while distance:
+                    other, both = self._shuffle(total, distance, "0xffffffff", dt.F32), self.b.reg("f32")
+                    self.b.emit("add.f32", both, total, other)
+                    total, distance = both, distance // 2
+                self.b.emit("mov.f32", reg, total)
             return
         self._loop(loop.axis.name, ZERO, Lin(None, loop.axis.extent.as_static()), Lin(None, 1),
                    loop.body, loop.seed, loop.unroll)
@@ -730,6 +886,28 @@ class KernelLowering(Loops, Lanes, TensorCores):
             raise CompileError("TreeHalve with an inner tree is not supported")
         tid = self.scopes.lookup(tree.tid_var)
         arrays = [self.shared[buf] for buf in tree.bufs]
+        if self._tree_in_registers(tree):
+            # Every thread reads all the partials and folds them itself, pairing them as the
+            # tree does: the same result on every thread, with no store and no barrier.
+            self.b.comment(f"the tree's {tree.length} partials folded in registers, in its order")
+            types = [self._type(state) for state in tree.state]
+            held = [[self._from_shared(array, Lin(None, i), 0, d) for i in range(tree.length)]
+                    for array, d in zip(arrays, types)]
+            stride = tree.length // 2
+            while stride >= 1:
+                for i in range(stride):
+                    with self.scopes.nested():
+                        for values, state, partner, d in zip(held, tree.state, tree.state_b, types):
+                            self._types[partner] = d
+                            self.scopes.define(state, values[i])
+                            self.scopes.define(partner, values[i + stride])
+                        self._stmts(tree.combine_states, annotate=False)
+                        for values, state, d in zip(held, tree.state, types):
+                            values[i] = self._in_register(state, d)
+                stride //= 2
+            for values, state, d in zip(held, tree.state, types):
+                dt.move(self.b, self._register(state, d), values[0], d)
+            return
         stride = tree.length // 2
         while stride >= 1:
             self.b.comment(f"tree stride {stride}")
@@ -757,6 +935,20 @@ class KernelLowering(Loops, Lanes, TensorCores):
                 self.b.emit(f"ld.shared.{d.mem}", self._register(state, d), address(array.symbol))
             else:
                 dt.move(self.b, self._register(state, d), self._from_shared(array, Lin(None, 0), 0, d), d)
+
+    def _tree_in_registers(self, tree) -> bool:
+        """Whether a TreeHalve's partials are folded by every thread in registers, not in
+        shared memory level by level with a barrier after each: when it is one of the Tile's
+        own statements (it runs once), has few partials, and nothing after it reads what it
+        would have left in its arrays. The partials pair up as in the tree, so the result has
+        the same bits. Few: every thread now reads them all, where in the tree most threads
+        skipped; with 3 states of 16 partials each that was 6% slower than the tree, with up
+        to 3 of 4 it was faster or the same on all 116 kernels that have one."""
+        if not options.on("tree") or id(tree) not in self._tile_top \
+                or tree.length > 4 or tree.length * len(tree.state) > _TREE_IN_REGISTERS:
+            return False
+        after = self._tile_body[next(k for k, s in enumerate(self._tile_body) if s is tree) + 1:]
+        return not any(leaf in tree.bufs for stmt in after for node in walk(stmt) for leaf in string_leaves(node))
 
     def _from_shared(self, array, index: Lin, offset: int, d: dt.DType) -> str:
         """Entry index + offset of a shared array, as dtype d."""

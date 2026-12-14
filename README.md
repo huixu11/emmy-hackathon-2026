@@ -39,28 +39,36 @@
 > | on an NVIDIA L40S | ptxc as submitted | ptxc now | winner 1 | winner 2 |
 > |---|---|---|---|---|
 > | problems passed, of 358 | 358 | **358** | 357 | 249 |
-> | time / reference, the 11 hidden problems | 0.98x | **0.79x** | 0.81x | 0.85x |
-> | time / reference, the 32 f32 attention problems | 0.55x | **0.14x** | 0.14x | 0.27x |
-> | time / reference, the 149 f32 problems | 0.86x | **0.63x** | 0.64x | 0.75x |
-> | `h_a1_attention_96` (hidden set) | 56.6 us | **5.6 us** | 6.6 us | 11.5 us |
-> | `a01_attention` | 41.7 us | **4.2 us** | 6.2 us | 3.9 us |
-> | `w_a_512x64` | 199.6 us | **12.3 us** | 25.9 us | 34.3 us |
+> | time / reference, the 11 hidden problems | 0.97x | **0.78x** | 0.80x | 0.84x |
+> | time / reference, the 32 f32 attention problems | 0.55x | **0.13x** | 0.14x | 0.27x |
+> | time / reference, the 149 f32 problems | 0.86x | **0.62x** | 0.64x | 0.75x |
+> | `h_a1_attention_96` (hidden set) | 56.5 us | **5.6 us** | 6.7 us | 11.6 us |
+> | `h_m1_matmul_256` (hidden set) | 5.4 us | **4.8 us** | 5.6 us | 5.4 us |
+> | `a01_attention` | 41.7 us | **4.2 us** | 6.1 us | 3.9 us |
+> | `w_a_512x64` | 199.9 us | **11.5 us** | 25.9 us | 34.2 us |
 >
-> Against winner 2 ptxc is ahead overall (0.84x its time over the f32 problems it passes).
-> Against winner 1 it is level with a small lead (0.98x its time over the f32 problems), and
-> not ahead on every kernel: of the 36 f32 problems over
-> 4.5 us it is faster on 11 and slower on 16. Before these changes winner 1 was 1.4x faster
-> on attention. The 358 problems are 347 of this repository's own and the 11 hidden ones;
-> the organizers' own figures are over 257 tests they have not published, on an RTX 5090.
+> Against winner 2 ptxc is ahead overall (0.82x its time over the f32 problems it passes).
+> Against winner 1 it takes 0.96x the time over the f32 problems: of the 35 that take over
+> 4.5 us it is faster on 17, slower on 2 (`m01_matmul_512` by 10%, `x_a_cross` by 7%) and
+> within 3% on 16. It got there in two rounds. Before the first, winner 1 was 1.4x faster
+> on attention. After it the two were level overall, with winner 1 ahead on 16 kernels. The
+> second went through those 16, with every change raced on all 358 problems and kept only
+> if none got slower. The 358 problems are 347 of this repository's own and the 11 hidden ones; the
+> organizers' own figures are over 257 tests they have not published, on an RTX 5090.
 > See DESIGN.md, [Head to head with the winners](DESIGN.md#head-to-head-with-the-winners).
 >
 > What changed in the compiler:
 >
 > * In a block of keys each lane computes the scores of one key and the lanes pass them on;
 >   the softmax is updated once a block; a Tile's cells are numbered so that a row fills a
->   warp, with lanes left idle where a row has 22 cells; keys stored by rows are read by
->   several lanes each. `--disable block+split` keeps every output bit of the IR's order.
+>   warp, with lanes left idle or the row in two parts where it has 22 or 11 cells; keys
+>   stored by rows are read by several lanes each.
+> * Outside attention: a long sum's threads take runs of 4 neighbours; a small halving tree
+>   is folded in registers; softmax takes one exp where it took two; a launch's idle
+>   threads join the cells; a tiled matmul computes two patches a thread on half its block.
 > * `.minnctapersm 1` for launches of a few blocks, and of up to 128 where lanes share work.
+> * `--disable block+split+deal+chains+spread` keeps every output bit of the IR's order;
+>   the other rewrites change none.
 > * `ptxsim/`, a PTX simulator that runs every kernel without a GPU and reports races, reads
 >   outside a buffer and registers read before written. It found two reads outside a buffer
 >   that the GPU never showed, both fixed. All 393 kernels pass in it.
